@@ -47,6 +47,27 @@ constexpr qint64 kCompressionSummaryLogIntervalMs = 500;
 constexpr qint64 kDirectionalMeterFreshnessMs = 500;
 constexpr int kMinTxWaveformSourceIndex = 8;
 
+// Wall-clock exponential smoothing for FWDPWR anchored to FlexRadio's 20 Hz
+// (50 ms) cadence: alpha = 1 - exp(-dt / tau) matches legacy alpha=0.50 attack
+// and alpha=0.15 decay at dt=50 ms while keeping slower pollers responsive.
+constexpr double kFwdPowerRefDtSec = 0.050;
+constexpr double kFwdPowerLegacyAttackAlpha = 0.50;
+constexpr double kFwdPowerLegacyDecayAlpha = 0.15;
+constexpr double kFwdPowerMinDtSec = 0.001;
+constexpr double kFwdPowerMaxDtSec = 2.0;
+
+double fwdPowerAttackTauSec()
+{
+    static const double kTau = -kFwdPowerRefDtSec / std::log(1.0 - kFwdPowerLegacyAttackAlpha);
+    return kTau;
+}
+
+double fwdPowerDecayTauSec()
+{
+    static const double kTau = -kFwdPowerRefDtSec / std::log(1.0 - kFwdPowerLegacyDecayAlpha);
+    return kTau;
+}
+
 float compressionValueForGauge(float compPeakDb, float maximumDb)
 {
     // The radio reports COMPPEAK directly as the compression amount.
@@ -361,6 +382,7 @@ void MeterModel::removeMeter(int index)
         m_fwdPower = 0.0f;
         m_fwdPowerInstant = 0.0f;
         m_lastFwdPowerUpdateMs = 0;
+        m_lastFwdPowerReceiptNs = 0;
     }
     if (index == m_refPwrIdx) {
         m_refPwrIdx = -1;
@@ -627,6 +649,7 @@ void MeterModel::clear()
     m_lastTxMeterUpdateMs = 0;
     m_lastTxMeterReceivedNs = 0;
     m_lastFwdPowerUpdateMs = 0;
+    m_lastFwdPowerReceiptNs = 0;
     m_lastReflectedPowerUpdateMs = 0;
     m_lastSwrUpdateMs = 0;
     m_micPeak = -50.0f;
@@ -1012,6 +1035,13 @@ void MeterModel::setLastSwrUpdateMsForTest(qint64 ms)
         ? receiveMonotonicNs() - (QDateTime::currentMSecsSinceEpoch() - ms) * 1'000'000 : 0;
 }
 
+void MeterModel::updateValuesWithReceiptForTest(const QVector<quint16>& ids,
+                                                const QVector<float>& vals,
+                                                ReceiveReceipt receipt)
+{
+    applyValues(ids, vals, receipt);
+}
+
 void MeterModel::updateReceivedValues(const ReceiveMeterBatch& batch)
 {
     if (!batch.current() || batch.receipt.monotonicNs <= 0 || batch.receipt.utcMs <= 0
@@ -1133,17 +1163,31 @@ void MeterModel::applyValues(const QVector<quint16>& ids, const QVector<Value>& 
             m_fwdPowerInstant = watts;
             fwdInstantChanged = true;
             directionalChanged = true;
-            // Fast attack (α=0.5), slow decay (α=0.15) for a stable display (#980).
-            // On unkey the radio reports 0 dBm (0.001 W, not 0), which the slow decay
-            // would approach over ~3 s; snap to zero at kNoCarrierWatts so FWDPWR drops
-            // with REFPWR (unsmoothed) instead of claiming power from an idle radio.
+            // Wall-clock exponential smoothing anchored to FlexRadio's 20 Hz (50 ms)
+            // cadence (attack α=0.50, decay α=0.15) so slower meter pollers share the
+            // same response time constants. On unkey, 0 dBm (0.001 W) snaps to zero.
             if (watts <= kNoCarrierWatts) {
                 m_fwdPower = 0.0f;
+                m_lastFwdPowerReceiptNs = 0;
             } else if (m_fwdPower < 0.01f) {
                 m_fwdPower = watts;  // first sample — no smoothing
+                m_lastFwdPowerReceiptNs = receipt.monotonicNs > 0 ? receipt.monotonicNs : 0;
             } else {
-                float alpha = (watts > m_fwdPower) ? 0.5f : 0.15f;
+                const bool rising = watts > m_fwdPower;
+                float alpha = rising ? static_cast<float>(kFwdPowerLegacyAttackAlpha)
+                                     : static_cast<float>(kFwdPowerLegacyDecayAlpha);
+                if (receipt.monotonicNs > 0 && m_lastFwdPowerReceiptNs > 0
+                    && receipt.monotonicNs > m_lastFwdPowerReceiptNs) {
+                    const double dtSec = std::clamp(
+                        static_cast<double>(receipt.monotonicNs - m_lastFwdPowerReceiptNs) * 1e-9,
+                        kFwdPowerMinDtSec, kFwdPowerMaxDtSec);
+                    const double tauSec = rising ? fwdPowerAttackTauSec() : fwdPowerDecayTauSec();
+                    alpha = static_cast<float>(1.0 - std::exp(-dtSec / tauSec));
+                }
                 m_fwdPower = alpha * watts + (1.0f - alpha) * m_fwdPower;
+                if (receipt.monotonicNs > 0) {
+                    m_lastFwdPowerReceiptNs = receipt.monotonicNs;
+                }
             }
             txChanged = true;
         } else if (idx == m_refPwrIdx) {

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <limits>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -1215,6 +1216,237 @@ void testForwardPowerJustAboveTheThresholdStaysSmoothed()
            keyed > 4.0f && after > 0.01f);
 }
 
+void feedReceivedMeter(MeterModel& model, quint16 id, float value,
+                       qint64 monotonicNs, qint64 utcMs,
+                       const ReceiveDataLease& lease)
+{
+    ReceiveMeterBatch batch;
+    batch.lease = lease;
+    batch.receipt = {monotonicNs, utcMs};
+    batch.samples.append(ReceiveMeterSample{id, value, lease});
+    model.updateReceivedValues(batch);
+}
+
+void testForwardPowerDtSmoothingMatchesFlex20Hz()
+{
+    const auto epoch = std::make_shared<ReceiveDataEpoch>();
+    epoch->active.store(true, std::memory_order_release);
+    const ReceiveDataLease lease(epoch);
+
+    const qint64 baseNs = receiveMonotonicNs() - 5'000'000'000LL;
+    const qint64 baseMs = QDateTime::currentMSecsSinceEpoch() - 5000;
+    constexpr qint64 kFlexDtNs = 50'000'000LL;
+
+    // FlexRadio dBm meter at 20 Hz (dt = 50 ms).
+    MeterModel flexDbm;
+    flexDbm.defineMeter(txMeter(8, "FWDPWR", "dBm"));
+    const float dbm20W = 10.0f * std::log10(20.0f * 1000.0f);
+    const float dbm100W = 10.0f * std::log10(100.0f * 1000.0f);
+
+    feedReceivedMeter(flexDbm, 8, dbm20W, baseNs, baseMs, lease);
+    const float seeded = flexDbm.fwdPower();
+
+    feedReceivedMeter(flexDbm, 8, dbm100W, baseNs + kFlexDtNs, baseMs + 50, lease);
+    const float afterAttack = flexDbm.fwdPower();
+    const double attackAlpha =
+        static_cast<double>(afterAttack - seeded) / static_cast<double>(flexDbm.fwdPowerInstant() - seeded);
+
+    feedReceivedMeter(flexDbm, 8, dbm20W, baseNs + 2 * kFlexDtNs, baseMs + 100, lease);
+    const float afterDecay = flexDbm.fwdPower();
+    const double decayAlpha =
+        static_cast<double>(afterAttack - afterDecay)
+        / static_cast<double>(afterAttack - flexDbm.fwdPowerInstant());
+
+    report("Flex 20 Hz (dt=50 ms) attack alpha matches legacy 0.50 within 1e-6",
+           std::fabs(attackAlpha - 0.50) < 1e-6);
+    report("Flex 20 Hz (dt=50 ms) decay alpha matches legacy 0.15 within 1e-6",
+           std::fabs(decayAlpha - 0.15) < 1e-6);
+
+    // Multi-step 20 Hz trajectory must match fixed-alpha recurrence bit-for-bit.
+    MeterModel flexWatts;
+    flexWatts.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+    const std::vector<float> sequence = {20.0f, 100.0f, 100.0f, 100.0f, 20.0f, 20.0f, 20.0f};
+    float legacyExpected = 0.0f;
+    bool exactMatch = true;
+    for (std::size_t i = 0; i < sequence.size(); ++i) {
+        const float w = sequence[i];
+        feedReceivedMeter(flexWatts, 8, w,
+                          baseNs + static_cast<qint64>(i) * kFlexDtNs,
+                          baseMs + static_cast<qint64>(i) * 50, lease);
+        if (i == 0) {
+            legacyExpected = w;
+        } else {
+            const float legacyAlpha = (w > legacyExpected) ? 0.5f : 0.15f;
+            legacyExpected = legacyAlpha * w + (1.0f - legacyAlpha) * legacyExpected;
+        }
+        if (std::fabs(flexWatts.fwdPower() - legacyExpected) > 1e-5f) {
+            exactMatch = false;
+        }
+    }
+    report("Flex 20 Hz multi-step attack/decay trajectory has zero regression", exactMatch);
+}
+
+void testForwardPowerDtSmoothingMatchesWallClockAtIcomCadences()
+{
+    const auto epoch = std::make_shared<ReceiveDataEpoch>();
+    epoch->active.store(true, std::memory_order_release);
+    const ReceiveDataLease lease(epoch);
+
+    const qint64 baseNs = receiveMonotonicNs() - 5'000'000'000LL;
+    const qint64 baseMs = QDateTime::currentMSecsSinceEpoch() - 5000;
+    const double kExpectedDecayTauSec = -0.050 / std::log(1.0 - 0.15);
+
+    // Compute Flex 300 ms reference decay (6 steps of 50 ms: 100 W -> 10 W).
+    MeterModel flexRef;
+    flexRef.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+    feedReceivedMeter(flexRef, 8, 100.0f, baseNs, baseMs, lease);
+    for (int i = 1; i <= 6; ++i) {
+        feedReceivedMeter(flexRef, 8, 10.0f,
+                          baseNs + i * 50'000'000LL, baseMs + i * 50, lease);
+    }
+    const float flexDecayAt300Ms = flexRef.fwdPower();
+
+    // --- Icom fast LAN cadence (dt = 100 ms) ---
+    {
+        constexpr qint64 kDtNs = 100'000'000LL;
+
+        // Direct 0 -> 100 W step after silent TX poll reaches >=94% immediately.
+        MeterModel stepModel;
+        stepModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(stepModel, 8, 0.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(stepModel, 8, 100.0f, baseNs + kDtNs, baseMs + 100, lease);
+        report("Icom 100 ms cadence 0->100 W step reaches >=94% within 200 ms",
+               stepModel.fwdPower() >= 94.0f);
+
+        // Ramp / mid-TX step (5 W -> 100 W) exercising dt-scaled IIR attack.
+        MeterModel attackModel;
+        attackModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(attackModel, 8, 5.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(attackModel, 8, 100.0f, baseNs + kDtNs, baseMs + 100, lease);
+        const double alpha100 = (attackModel.fwdPower() - 5.0) / (100.0 - 5.0);
+        feedReceivedMeter(attackModel, 8, 100.0f, baseNs + 2 * kDtNs, baseMs + 200, lease);
+        report("Icom 100 ms attack alpha is 0.75 and 5->100 W reaches >=94 W by 200 ms",
+               std::fabs(alpha100 - 0.75) < 1e-6 && attackModel.fwdPower() >= 94.0f);
+
+        // Decay (100 W -> 10 W) over 300 ms matches Flex's 300 ms wall-clock decay.
+        MeterModel decayModel;
+        decayModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(decayModel, 8, 100.0f, baseNs, baseMs, lease);
+        for (int i = 1; i <= 3; ++i) {
+            feedReceivedMeter(decayModel, 8, 10.0f,
+                              baseNs + i * kDtNs, baseMs + i * 100, lease);
+        }
+        const double observedTau =
+            -0.300 / std::log((decayModel.fwdPower() - 10.0) / 90.0);
+        report("Icom 100 ms decay matches Flex ~308 ms wall-clock time constant",
+               std::fabs(decayModel.fwdPower() - flexDecayAt300Ms) < 1e-3f
+                   && std::fabs(observedTau - kExpectedDecayTauSec) < 1e-4);
+    }
+
+    // --- Icom standard cadence (dt = 214 ms) ---
+    {
+        constexpr qint64 kDtNs = 214'000'000LL;
+
+        // Direct 0 -> 100 W step after silent TX poll reaches >=94% immediately.
+        MeterModel stepModel;
+        stepModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(stepModel, 8, 0.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(stepModel, 8, 100.0f, baseNs + kDtNs, baseMs + 214, lease);
+        report("Icom 214 ms cadence 0->100 W step reaches >=94% within 250 ms",
+               stepModel.fwdPower() >= 94.0f);
+
+        // Ramp / mid-TX step (1 W -> 100 W) exercising dt-scaled IIR attack in 1 poll.
+        MeterModel attackModel;
+        attackModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(attackModel, 8, 1.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(attackModel, 8, 100.0f, baseNs + kDtNs, baseMs + 214, lease);
+        report("Icom 214 ms cadence 1->100 W step reaches >=94 W in one 214 ms sample",
+               attackModel.fwdPower() >= 94.0f);
+
+        // Decay (100 W -> 10 W) preserves ~308 ms wall-clock time constant.
+        MeterModel decayModel;
+        decayModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(decayModel, 8, 100.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(decayModel, 8, 10.0f, baseNs + kDtNs, baseMs + 214, lease);
+        const double tau1 = -0.214 / std::log((decayModel.fwdPower() - 10.0) / 90.0);
+        feedReceivedMeter(decayModel, 8, 10.0f, baseNs + 2 * kDtNs, baseMs + 428, lease);
+        const double tau2 = -0.428 / std::log((decayModel.fwdPower() - 10.0) / 90.0);
+        report("Icom 214 ms decay preserves ~308 ms wall-clock time constant",
+               std::fabs(tau1 - kExpectedDecayTauSec) < 1e-4
+                   && std::fabs(tau2 - kExpectedDecayTauSec) < 1e-4);
+    }
+
+    // Reset on unkey (zero) and clear(): receipt timestamp does not leak across overs.
+    {
+        MeterModel resetModel;
+        resetModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(resetModel, 8, 100.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(resetModel, 8, 0.0f, baseNs + 50'000'000LL, baseMs + 50, lease);
+        const bool droppedToZero = nearlyEqual(resetModel.fwdPower(), 0.0f);
+
+        // New over 2 seconds later at 50 ms cadence must start cleanly.
+        const qint64 over2Ns = baseNs + 2'000'000'000LL;
+        feedReceivedMeter(resetModel, 8, 20.0f, over2Ns, baseMs + 2000, lease);
+        feedReceivedMeter(resetModel, 8, 100.0f, over2Ns + 50'000'000LL, baseMs + 2050, lease);
+        const double alphaOver2 = (resetModel.fwdPower() - 20.0) / 80.0;
+        report("FWDPWR receipt clock resets cleanly on unkey zero",
+               droppedToZero && std::fabs(alphaOver2 - 0.50) < 1e-6);
+
+        resetModel.clear();
+        resetModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(resetModel, 8, 20.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(resetModel, 8, 100.0f, baseNs + 50'000'000LL, baseMs + 50, lease);
+        const double alphaAfterClear = (resetModel.fwdPower() - 20.0) / 80.0;
+        report("FWDPWR receipt clock resets cleanly on disconnect clear()",
+               std::fabs(alphaAfterClear - 0.50) < 1e-6);
+    }
+}
+
+void testForwardPowerZeroTimestampPreservesLegacySmoothing()
+{
+    MeterModel model;
+    model.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+    const qint64 utcMs = QDateTime::currentMSecsSinceEpoch();
+    const ReceiveReceipt zeroReceipt{0, utcMs};
+
+    model.updateValuesWithReceiptForTest({8}, {20.0f}, zeroReceipt);
+    const float seeded = model.fwdPower();
+
+    model.updateValuesWithReceiptForTest({8}, {100.0f}, zeroReceipt);
+    const float afterAttack = model.fwdPower();
+    const double attackAlpha = (afterAttack - seeded) / (100.0 - seeded);
+
+    model.updateValuesWithReceiptForTest({8}, {20.0f}, zeroReceipt);
+    const float afterDecay = model.fwdPower();
+    const double decayAlpha = (afterAttack - afterDecay) / (afterAttack - 20.0);
+
+    model.updateValuesWithReceiptForTest({8}, {0.0f}, zeroReceipt);
+
+    report("legacy zero-timestamp callers preserve 0.50 attack and 0.15 decay",
+           nearlyEqual(seeded, 20.0f)
+               && std::fabs(attackAlpha - 0.50) < 1e-6
+               && std::fabs(decayAlpha - 0.15) < 1e-6
+               && nearlyEqual(model.fwdPower(), 0.0f));
+
+    // Equal monotonic timestamps also fall back cleanly to legacy alpha, and
+    // extreme gaps clamp safely to 2.0 s without NaN/inf.
+    MeterModel edgeModel;
+    edgeModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+    const qint64 t0 = receiveMonotonicNs() - 15'000'000'000LL;
+    edgeModel.updateValuesWithReceiptForTest({8}, {20.0f}, {t0, utcMs - 15000});
+    edgeModel.updateValuesWithReceiptForTest({8}, {100.0f}, {t0, utcMs - 15000});
+    const double equalTsAlpha = (edgeModel.fwdPower() - 20.0) / 80.0;
+
+    edgeModel.updateValuesWithReceiptForTest({8}, {10.0f},
+                                             {t0 + 10'000'000'000LL, utcMs - 5000});
+    const double expectedClampedDecay =
+        10.0 + (60.0 - 10.0) * std::exp(-2.0 / (-0.050 / std::log(1.0 - 0.15)));
+    report("equal timestamps fall back to legacy alpha and huge dt clamps to 2.0 s",
+           std::fabs(equalTsAlpha - 0.50) < 1e-6
+               && std::isfinite(edgeModel.fwdPower())
+               && std::fabs(edgeModel.fwdPower() - expectedClampedDecay) < 1e-3);
+}
+
 // Find a meter entry by name in the allMeters() array.
 QJsonObject meterNamed(const QJsonArray& all, const QString& name)
 {
@@ -2088,6 +2320,9 @@ int main(int argc, char** argv)
     testForwardPowerDoesNotLingerAcrossRepeatedNoCarrierSamples();
     testForwardPowerStillSmoothsRealReadings();
     testForwardPowerJustAboveTheThresholdStaysSmoothed();
+    testForwardPowerDtSmoothingMatchesFlex20Hz();
+    testForwardPowerDtSmoothingMatchesWallClockAtIcomCadences();
+    testForwardPowerZeroTimestampPreservesLegacySmoothing();
     testSwrIsLiveWhileTxMetersAreFresh();
     testSwrIsSuppressedOnceTxMetersGoStale();
     testStaleSwrIsNotEmittedToConsumers();
