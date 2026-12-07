@@ -577,6 +577,199 @@ int main()
         check(scheduler.recentTransactions().back().eventId == 141,
               "history clear and scheduler reset never reuse event IDs");
     }
+
+    // RTT/jitter-adaptive read timeout (G2-1).
+    {
+        IcomCivScheduler scheduler;
+        check(scheduler.readTimeoutMs() == IcomCivScheduler::kReadTimeoutMs,
+              "default read timeout stays 350 ms when link metrics are unset");
+        scheduler.setLinkMetrics(6, 3);
+        check(scheduler.readTimeoutMs() == 350,
+              "fast LAN metrics stay clamped at the 350 ms floor");
+        scheduler.setLinkMetrics(150, 31);
+        check(scheduler.readTimeoutMs() == 824,
+              "cross-country Tailscale metrics adapt timeout to 3*rtt + 4*jitter + 250");
+        scheduler.enqueue(read("control.agc", 0x16, 0x12, Priority::Control), 0);
+        check(scheduler.takeNext(0).has_value(), "adaptive timeout fixture dispatches");
+        check(scheduler.observe(reply(0x16, 0x12, 0x02), 392)
+                  == IcomCivScheduler::Observation::Accepted,
+              "a 392 ms WAN reply completes cleanly instead of timing out at 350 ms");
+        check(scheduler.stats().timeouts == 0,
+              "adaptive timeout eliminates false WAN timeout incidents");
+        scheduler.setLinkMetrics(1000, 500);
+        check(scheduler.readTimeoutMs() == IcomCivScheduler::kMaxReadTimeoutMs,
+              "extreme RTT/jitter clamps at the 2500 ms ceiling");
+        scheduler.setLinkMetrics(-1, -1);
+        check(scheduler.readTimeoutMs() == IcomCivScheduler::kReadTimeoutMs,
+              "negative RTT resets adaptive timeout to default");
+    }
+
+    // Pipelined read-only slots (maxReadInFlight = 3) with prefix matching,
+    // FA refusal attribution, independent expiration, and strict write serialization.
+    {
+        IcomCivScheduler scheduler;
+        scheduler.setMaxReadInFlight(3);
+        check(scheduler.maxReadInFlight() == 3, "read pipeline accepts up to 3 concurrent slots");
+        scheduler.setMaxReadInFlight(99);
+        check(scheduler.maxReadInFlight() == IcomCivScheduler::kMaxReadInFlightLimit,
+              "read pipeline clamps at kMaxReadInFlightLimit");
+
+        for (std::uint8_t ch = 1; ch <= 4; ++ch) {
+            auto req = read("memory." + std::to_string(ch), 0x1A, 0x00, Priority::Maintenance);
+            req.replyDataPrefix = {0x00, ch};
+            scheduler.enqueue(std::move(req), 1000);
+        }
+        const auto d1 = scheduler.takeNext(1000);
+        const auto d2 = scheduler.takeNext(1000);
+        const auto d3 = scheduler.takeNext(1000);
+        const auto d4 = scheduler.takeNext(1000);
+        check(d1 && d1->key == "memory.1" && d2 && d2->key == "memory.2"
+                  && d3 && d3->key == "memory.3" && !d4,
+              "pipelined read mode fills 3 read slots immediately and holds the 4th");
+        check(scheduler.stats().inFlightCount == 3, "stats track active in-flight read count");
+
+        // Reply for slot 2 matches slot 2 without disturbing slots 1 and 3.
+        check(scheduler.observe(CivFrame{0xE0, 0xB6, 0x1A, true, 0x00, {0x00, 0x02, 0xFF}}, 1020)
+                  == IcomCivScheduler::Observation::Accepted,
+              "prefix-matched reply retires its own pipelined slot");
+        check(scheduler.stats().inFlightCount == 2,
+              "sibling slots remain active after middle slot completes");
+
+        // FA refusal attributes to the oldest remaining in-flight slot (memory.1).
+        check(scheduler.observe(CivFrame{0xE0, 0xB6, kCivNg, false, 0, {}}, 1025)
+                  == IcomCivScheduler::Observation::Accepted,
+              "FA refusal resolves against the oldest in-flight slot");
+        check(scheduler.stats().refusals == 1 && scheduler.stats().lastRefusedKey == "memory.1",
+              "FA refusal records the exact refused transaction key");
+        check(scheduler.stats().inFlightCount == 1
+                  && scheduler.stats().inFlightKey == "memory.3",
+              "healthy sibling slot survives oldest slot refusal");
+
+        // Enqueue an Operator write while memory.3 is in flight: write waits, and
+        // memory.4 does NOT fill behind the waiting Operator write.
+        scheduler.enqueue(write("level.rf", 0x14, 0x02, 120, Priority::Operator), 1030);
+        check(!scheduler.takeNext(1030),
+              "write waits for in-flight reads and blocks lower-priority reads from refilling");
+
+        // Finish memory.3 -> Operator write dispatches immediately.
+        check(scheduler.observe(CivFrame{0xE0, 0xB6, 0x1A, true, 0x00, {0x00, 0x03, 0xFF}}, 1035)
+                  == IcomCivScheduler::Observation::Accepted,
+              "final in-flight read completes");
+        const auto w = scheduler.takeNext(1035);
+        check(w && w->key == "level.rf",
+              "waiting Operator write dispatches as soon as in-flight reads drain");
+        // While write is in flight, neither memory.4 nor a second write may pipeline.
+        scheduler.enqueue(write("level.af", 0x14, 0x01, 90, Priority::Operator), 1036);
+        check(!scheduler.takeNext(1065),
+              "reads and sibling writes never pipeline alongside an active write");
+        check(scheduler.observe(ok(), 1040) == IcomCivScheduler::Observation::Accepted,
+              "write ACK clears the serialized write slot");
+        const auto w2 = scheduler.takeNext(1040);
+        check(w2 && w2->key == "level.af",
+              "next serialized write dispatches once the first write completes");
+        check(scheduler.observe(ok(), 1045) == IcomCivScheduler::Observation::Accepted,
+              "second write completes");
+        const auto m4 = scheduler.takeNext(1045);
+        check(m4 && m4->key == "memory.4", "queued maintenance read resumes after writes");
+        check(scheduler.observe(CivFrame{0xE0, 0xB6, 0x1A, true, 0x00, {0x00, 0x04, 0xFF}}, 1050)
+                  == IcomCivScheduler::Observation::Accepted,
+              "fourth memory read completes");
+    }
+
+    // Independent per-slot timeout expiration and Emergency displacement of multiple reads.
+    {
+        IcomCivScheduler scheduler;
+        scheduler.setMaxReadInFlight(3);
+        scheduler.enqueue(read("r1", 0x16, 0x40, Priority::Control), 0);
+        check(scheduler.takeNext(0).has_value(), "r1 dispatches at t=0");
+        scheduler.enqueue(read("r2", 0x16, 0x41, Priority::Control), 100);
+        check(scheduler.takeNext(100).has_value(), "r2 dispatches at t=100");
+        scheduler.enqueue(read("r3", 0x16, 0x48, Priority::Control), 200);
+        check(scheduler.takeNext(200).has_value(), "r3 dispatches at t=200");
+
+        // At t=350, only r1 has reached 350 ms; r2 and r3 remain healthy.
+        check(scheduler.observe(reply(0x16, 0x41, 1), 350)
+                  == IcomCivScheduler::Observation::Accepted,
+              "r2 reply still matches after r1 independently expires at t=350");
+        check(scheduler.stats().timeouts == 1 && scheduler.stats().lastTimeoutKey == "r1"
+                  && scheduler.stats().inFlightCount == 1
+                  && scheduler.stats().inFlightKey == "r3",
+              "expiring r1 does not clobber healthy sibling r3");
+
+        // Emergency preempts active read slots.
+        scheduler.enqueue(write("ptt", 0x1C, 0x00, 0, Priority::Emergency), 360);
+        const auto em = scheduler.takeNext(360);
+        check(em && em->priority == Priority::Emergency && scheduler.stats().inFlightCount == 1,
+              "Emergency preempts active pipelined read slots");
+        check(scheduler.observe(ok(), 365) == IcomCivScheduler::Observation::Accepted,
+              "Emergency completes cleanly");
+    }
+
+    // Interactive quiet window and TX pause + TX Maintenance re-queue without burning timeouts.
+    {
+        IcomCivScheduler scheduler;
+        scheduler.setMaxReadInFlight(3);
+        scheduler.setInteractiveQuietUntil(1000, 350);
+        check(scheduler.isInteractiveQuiet(1000) && scheduler.isInteractiveQuiet(1349)
+                  && !scheduler.isInteractiveQuiet(1350),
+              "interactive quiet window bounds [now, now + duration)");
+
+        scheduler.enqueue(read("control.nr", 0x16, 0x40, Priority::Control), 1000);
+        scheduler.enqueue(read("memory.1", 0x1A, 0x00, Priority::Maintenance), 1000);
+        check(!scheduler.takeNext(1100),
+              "Control and Maintenance reads pause during the interactive quiet window");
+
+        scheduler.enqueue(read("meter.s", 0x15, 0x02, Priority::ActiveMeter), 1100);
+        const auto meter = scheduler.takeNext(1100);
+        check(meter && meter->key == "meter.s",
+              "ActiveMeter continues during interactive quiet window");
+        check(scheduler.observe(reply(0x15, 0x02, 0), 1110)
+                  == IcomCivScheduler::Observation::Accepted,
+              "meter completes");
+
+        const auto resumed = scheduler.takeNext(1350);
+        check(resumed && resumed->key == "control.nr",
+              "Control reads resume once interactive quiet window expires");
+        check(scheduler.observe(reply(0x16, 0x40, 0), 1355)
+                  == IcomCivScheduler::Observation::Accepted,
+              "control read completes");
+
+        // Dispatch memory.1 then enter TX before reply arrives; timeout during TX
+        // re-queues memory.1 at front without incrementing timeouts.
+        const auto mem = scheduler.takeNext(1360);
+        check(mem && mem->key == "memory.1", "maintenance memory read dispatches before TX");
+        scheduler.setTxActive(true);
+        check(scheduler.isTxActive(), "TX state is tracked");
+
+        auto txFreq = read("tx.freq", 0x1C, 0x03, Priority::Control);
+        txFreq.allowDuringTx = true;
+        scheduler.enqueue(std::move(txFreq), 1370);
+        scheduler.enqueue(read("control.nb", 0x16, 0x22, Priority::Control), 1370);
+        const auto allowed = scheduler.takeNext(1370);
+        check(allowed && allowed->key == "tx.freq",
+              "allowDuringTx Control read still dispatches while transmitting");
+        check(!scheduler.takeNext(1380),
+              "ordinary RX Control read stays paused during TX");
+
+        // Advance past memory.1's readTimeoutMs (1360 + 350 = 1710) while tx.freq
+        // (1370 + 350 = 1720) is still healthy.
+        check(scheduler.observe(reply(0x1C, 0x03, 0), 1715)
+                  == IcomCivScheduler::Observation::Accepted,
+              "tx.freq reply accepted while memory.1 times out under TX");
+        check(scheduler.stats().timeouts == 0
+                  && scheduler.stats().txDeferredRequeues == 1
+                  && scheduler.hasQueuedOrInFlight("memory.1"),
+              "Maintenance read timed out during TX re-queues without burning timeout count");
+
+        // Release TX -> memory.1 resumes cleanly.
+        scheduler.setTxActive(false);
+        const auto afterTx = scheduler.takeNext(1730);
+        check(afterTx && (afterTx->key == "control.nb" || afterTx->key == "memory.1"),
+              "paused background reads resume after TX ends");
+        const auto afterTx2 = scheduler.takeNext(1730);
+        check(afterTx2 && afterTx2->key != afterTx->key,
+              "re-queued maintenance read dispatches cleanly after TX ends");
+    }
     if (g_failures == 0) {
         std::printf("icom_civ_scheduler_test: all checks passed\n");
         return 0;
