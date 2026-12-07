@@ -63,6 +63,11 @@ public:
     [[nodiscard]] QHostAddress localBindAddress() const noexcept { return m_config.localBindAddress; }
 
     void sendPingNow();
+    void setFallbackRtt(int rttMs, int jitterMs = 0) noexcept;
+    [[nodiscard]] bool hasControlOpWaitTransport() const noexcept
+    {
+        return hasLiveSocket() || static_cast<bool>(m_testReader);
+    }
     [[nodiscard]] qint64 lastAcceptedRxAtMs() const noexcept;
     [[nodiscard]] qint64 clockElapsedMs() const noexcept;
     [[nodiscard]] bool waitForControlOpReply(AuthKind expectedKind, quint16 expectedInnerSeq, int timeoutMs);
@@ -110,14 +115,20 @@ private slots:
 private:
     friend struct IcomStreamTestAccess;
     std::function<void(std::span<const std::uint8_t>)> m_testWriter;
+    std::function<std::optional<QByteArray>(int timeoutMs)> m_testReader;
+    void handleSocketError(QAbstractSocket::SocketError error);
+    void inspectControlOpWaitDatagram(const QByteArray& buf, std::uint8_t expectedOp,
+                                      quint16 expectedInnerSeq, bool& matched, bool& succeeded);
     void handleDatagram(const QByteArray& datagram);
     void handleDatagramAt(const QByteArray& datagram, qint64 nowMs);
     void handlePingAt(const Ping& ping, qint64 nowMs);
     void sendPingAt(qint64 nowMs);
     void checkLivenessAt(qint64 nowMs);
+    void effectiveRttJitter(int& rttMs, int& jitterMs) const noexcept;
     [[nodiscard]] int livenessTimeoutMs() const noexcept;
     [[nodiscard]] int reorderDeadlineMs() const noexcept;
     [[nodiscard]] int retxRetryIntervalMs() const noexcept;
+    [[nodiscard]] int maxRetxRetries() const noexcept;
     void recordSendFailureAt(qint64 nowMs, bool isFatalNetworkError, const QString& detail);
     void handleRetransmitRequest(std::span<const std::uint8_t> pkt);
     void deliver(const QByteArray& packet);
@@ -161,6 +172,7 @@ private:
     std::atomic<bool> m_hasLocalAddressFailure{false};
     bool m_failedEmitted = false;
     bool m_inWrite = false;
+    bool m_inControlOpWait = false;
     QAbstractSocket::SocketError m_lastWriteSocketError = QAbstractSocket::UnknownSocketError;
     int m_sendFailureStreak = 0;
     qint64 m_sendFailureFirstMs = -1;
@@ -193,7 +205,6 @@ private:
         qint64 lastSentAtMs = -1;
         int retries = 0;
     };
-    static constexpr int kMaxRetxRetries = 3;
     QMap<quint16, QByteArray> m_reorder;
     QMap<quint16, qint64> m_reorderArrivals;
     QMap<quint16, RetxState> m_retxState;
@@ -216,6 +227,8 @@ private:
     double m_rttEwmaMs = -1.0;
     double m_jitterEwmaMs = -1.0;
     int m_prevRttSampleMs = -1;
+    int m_fallbackRttMs = -1;
+    int m_fallbackJitterMs = 0;
 
     QElapsedTimer m_idleSince;
     QElapsedTimer m_activityClock;

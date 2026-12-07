@@ -148,9 +148,15 @@ bool IcomStream::bindOnly(const Config& config)
     m_hasLocalAddressFailure.store(false, std::memory_order_release);
     m_failedEmitted = false;
     m_inWrite = false;
+    m_inControlOpWait = false;
     m_lastWriteSocketError = QAbstractSocket::UnknownSocketError;
     m_sendFailureStreak = 0;
     m_sendFailureFirstMs = -1;
+    {
+        QMutexLocker lock(&m_countersMutex);
+        m_fallbackRttMs = -1;
+        m_fallbackJitterMs = 0;
+    }
 
     QHostAddress bindAddress(QHostAddress::AnyIPv4);
     if (config.requireExplicitLocalBind) {
@@ -176,24 +182,7 @@ bool IcomStream::bindOnly(const Config& config)
     }
 
     m_socket = new QUdpSocket(this);
-    connect(m_socket, &QAbstractSocket::errorOccurred, this,
-            [this](QAbstractSocket::SocketError error) {
-                QString errStr;
-                {
-                    QMutexLocker lock(&m_countersMutex);
-                    ++m_counters.socketErrors;
-                    errStr = m_socket ? m_socket->errorString()
-                                      : QStringLiteral("socket unavailable");
-                    m_counters.lastSocketError = errStr;
-                }
-                qCWarning(lcIcomStream) << "UDP socket error on the"
-                                        << roleName(m_config.role) << "stream:" << errStr;
-                if (m_inWrite) {
-                    m_lastWriteSocketError = error;
-                } else if (isFatalNetworkSocketError(error)) {
-                    recordSendFailureAt(clockElapsedMs(), true, errStr);
-                }
-            });
+    connect(m_socket, &QAbstractSocket::errorOccurred, this, &IcomStream::handleSocketError);
 
     if (!m_socket->bind(bindAddress, config.localPort)) {
         {
@@ -304,10 +293,12 @@ void IcomStream::stop()
         }
     }
     if (m_socket) {
+        m_socket->disconnect(this);
         m_socket->close();
         m_socket->deleteLater();
         m_socket = nullptr;
     }
+    m_inControlOpWait = false;
     m_ready.store(false, std::memory_order_release);
     m_linkHealthy.store(false, std::memory_order_release);
     m_gotRemoteSid = false;
@@ -375,6 +366,40 @@ void IcomStream::sendPingNow()
     sendPingAt(clockElapsedMs());
 }
 
+void IcomStream::setFallbackRtt(int rttMs, int jitterMs) noexcept
+{
+    if (rttMs < 0) {
+        return;
+    }
+    QMutexLocker lock(&m_countersMutex);
+    m_fallbackRttMs = rttMs;
+    m_fallbackJitterMs = std::max(0, jitterMs);
+}
+
+void IcomStream::handleSocketError(QAbstractSocket::SocketError error)
+{
+    // waitForReadyRead() emits SocketTimeoutError on every poll timeout; UDP
+    // has no kernel read-timeout fault, so suppress it here.
+    if (error == QAbstractSocket::SocketTimeoutError) {
+        return;
+    }
+    QString errStr;
+    {
+        QMutexLocker lock(&m_countersMutex);
+        ++m_counters.socketErrors;
+        errStr = m_socket ? m_socket->errorString()
+                          : QStringLiteral("socket unavailable");
+        m_counters.lastSocketError = errStr;
+    }
+    qCWarning(lcIcomStream) << "UDP socket error on the"
+                            << roleName(m_config.role) << "stream:" << errStr;
+    if (m_inWrite) {
+        m_lastWriteSocketError = error;
+    } else if (isFatalNetworkSocketError(error)) {
+        recordSendFailureAt(clockElapsedMs(), true, errStr);
+    }
+}
+
 qint64 IcomStream::lastAcceptedRxAtMs() const noexcept
 {
     QMutexLocker lock(&m_countersMutex);
@@ -387,21 +412,87 @@ qint64 IcomStream::clockElapsedMs() const noexcept
     return m_activityClock.isValid() ? m_activityClock.elapsed() : 0;
 }
 
+void IcomStream::inspectControlOpWaitDatagram(const QByteArray& buf, std::uint8_t expectedOp,
+                                              quint16 expectedInnerSeq, bool& matched,
+                                              bool& succeeded)
+{
+    matched = false;
+    succeeded = false;
+    const auto pkt = asSpan(buf);
+    if (pkt.size() < kHeaderSize) {
+        return;
+    }
+    const Header h = parseHeader(pkt);
+    if (m_gotRemoteSid && m_remoteSid != 0 && m_localSid != 0
+        && (h.sentId != m_remoteSid || h.rcvdId != m_localSid)) {
+        return;
+    }
+    if (isPing(pkt)) {
+        if (auto p = parsePing(pkt); p && !p->isReply) {
+            sendRaw(buildPingReply(m_localSid, m_remoteSid, *p));
+        }
+        return;
+    }
+    if (h.type == static_cast<quint16>(PacketType::Retransmit)) {
+        handleRetransmitRequest(pkt);
+        return;
+    }
+    if (h.type == static_cast<quint16>(PacketType::Disconnect)
+        && expectedOp == static_cast<std::uint8_t>(AuthKind::Deauth)) {
+        matched = true;
+        succeeded = true;
+        return;
+    }
+    const ControlOpReply reply = parseControlOpReply(pkt);
+    if (reply.valid && reply.op == expectedOp && reply.innerSeq == expectedInnerSeq) {
+        matched = true;
+        succeeded = (reply.status == 0);
+    }
+}
+
 bool IcomStream::waitForControlOpReply(AuthKind expectedKind, quint16 expectedInnerSeq, int timeoutMs)
 {
-    if (!hasLiveSocket() || !m_ready.load(std::memory_order_acquire)
+    if (!hasControlOpWaitTransport() || !m_ready.load(std::memory_order_acquire)
         || m_hasLocalAddressFailure.load(std::memory_order_acquire) || timeoutMs <= 0) {
         return false;
     }
+    // Suppress onReadyRead() while waiting synchronously so waitForReadyRead()'s
+    // synchronous readyRead signal cannot steal replies or forward teardown
+    // notifications to IcomSession::onControlPayload().
+    m_inControlOpWait = true;
+    const auto resetWait = qScopeGuard([this] { m_inControlOpWait = false; });
+
     QElapsedTimer deadline;
     deadline.start();
     const std::uint8_t expectedOp = static_cast<std::uint8_t>(expectedKind);
 
-    while (m_socket && deadline.elapsed() < timeoutMs) {
-        const int remaining = std::max(1, timeoutMs - static_cast<int>(deadline.elapsed()));
-        if (!m_socket->hasPendingDatagrams() && !m_socket->waitForReadyRead(std::min(remaining, 50))) {
-            continue;
+    if (m_testReader) {
+        while (deadline.elapsed() < timeoutMs) {
+            const int remaining = std::max(1, timeoutMs - static_cast<int>(deadline.elapsed()));
+            const auto next = m_testReader(std::min(remaining, 50));
+            if (!next.has_value()) {
+                return false;
+            }
+            if (next->isEmpty()) {
+                continue;
+            }
+            bool matched = false;
+            bool succeeded = false;
+            inspectControlOpWaitDatagram(*next, expectedOp, expectedInnerSeq, matched, succeeded);
+            if (matched) {
+                return succeeded;
+            }
         }
+        return false;
+    }
+
+    int rttMs = 0;
+    int jitterMs = 0;
+    effectiveRttJitter(rttMs, jitterMs);
+    const int probeAtMs = std::max(100, rttMs + 40);
+    bool sentProbeIdle = false;
+
+    const auto drainPending = [&](bool& matched, bool& succeeded) {
         int drained = 0;
         while (m_socket && m_socket->hasPendingDatagrams() && drained < kMaxDatagramsPerLap) {
             ++drained;
@@ -412,29 +503,32 @@ bool IcomStream::waitForControlOpReply(AuthKind expectedKind, quint16 expectedIn
                 continue;
             }
             buf.resize(static_cast<qsizetype>(n));
-            const auto pkt = asSpan(buf);
-            if (pkt.size() < kHeaderSize) {
-                continue;
+            inspectControlOpWaitDatagram(buf, expectedOp, expectedInnerSeq, matched, succeeded);
+            if (matched) {
+                return;
             }
-            const Header h = parseHeader(pkt);
-            if (m_gotRemoteSid && m_remoteSid != 0 && m_localSid != 0
-                && (h.sentId != m_remoteSid || h.rcvdId != m_localSid)) {
-                continue;
+        }
+    };
+
+    while (m_socket && deadline.elapsed() < timeoutMs) {
+        bool matched = false;
+        bool succeeded = false;
+        if (m_socket->hasPendingDatagrams()) {
+            drainPending(matched, succeeded);
+            if (matched) {
+                return succeeded;
             }
-            if (isPing(pkt)) {
-                if (auto p = parsePing(pkt); p && !p->isReply) {
-                    sendRaw(buildPingReply(m_localSid, m_remoteSid, *p));
-                }
-                continue;
+        }
+        const int remaining = std::max(1, timeoutMs - static_cast<int>(deadline.elapsed()));
+        if (m_socket->waitForReadyRead(std::min(remaining, 50))) {
+            drainPending(matched, succeeded);
+            if (matched) {
+                return succeeded;
             }
-            if (h.type == static_cast<quint16>(PacketType::Retransmit)) {
-                handleRetransmitRequest(pkt);
-                continue;
-            }
-            const ControlOpReply reply = parseControlOpReply(pkt);
-            if (reply.valid && reply.op == expectedOp && reply.innerSeq == expectedInnerSeq) {
-                return reply.status == 0;
-            }
+        } else if (!sentProbeIdle && deadline.elapsed() >= probeAtMs) {
+            sentProbeIdle = true;
+            sendTrackedImpl(buildIdle(m_localSid, m_remoteSid, 0), false);
+            flush();
         }
     }
     return false;
@@ -555,6 +649,9 @@ void IcomStream::sendTrackedImpl(std::vector<std::uint8_t> packet, bool isPayloa
 
 void IcomStream::onReadyRead()
 {
+    if (m_inControlOpWait) {
+        return;
+    }
     int drained = 0;
     while (m_socket && m_socket->hasPendingDatagrams() && drained < kMaxDatagramsPerLap) {
         ++drained;
@@ -665,6 +762,7 @@ void IcomStream::handleDatagramAt(const QByteArray& datagram, qint64 nowMs)
             m_pingTimer = new QTimer(this);
             connect(m_pingTimer, &QTimer::timeout, this, &IcomStream::onPingTick);
             m_pingTimer->start(kPingIntervalMs);
+            sendPingAt(nowMs);
 
             if (m_config.role != Role::Control) {
                 m_reorderTimer = new QTimer(this);
@@ -826,45 +924,55 @@ void IcomStream::queueForReorderAt(quint16 seq, const QByteArray& packet, qint64
     }
 }
 
+void IcomStream::effectiveRttJitter(int& rttMs, int& jitterMs) const noexcept
+{
+    QMutexLocker lock(&m_countersMutex);
+    if (m_counters.rttMs >= 0) {
+        rttMs = m_counters.rttMs;
+        jitterMs = std::max(0, m_counters.jitterMs);
+    } else if (m_fallbackRttMs >= 0) {
+        rttMs = m_fallbackRttMs;
+        jitterMs = m_fallbackJitterMs;
+    } else {
+        rttMs = 0;
+        jitterMs = 0;
+    }
+}
+
 int IcomStream::reorderDeadlineMs() const noexcept
 {
     int rtt = 0;
     int jitter = 0;
-    {
-        QMutexLocker lock(&m_countersMutex);
-        rtt = std::max(0, m_counters.rttMs);
-        jitter = std::max(0, m_counters.jitterMs);
-    }
+    effectiveRttJitter(rtt, jitter);
     switch (m_config.role) {
     case Role::Audio:
-        return std::clamp(rtt + 3 * jitter + 40, 80, 350);
+        return std::clamp(rtt + 3 * jitter + 60, 120, 350);
     case Role::Serial:
         return std::clamp(2 * rtt + 4 * jitter + 80, 150, 900);
     case Role::Control:
         return kReorderHoldMs + std::clamp(rtt + 3 * jitter + 40, kReorderHoldMs, 300);
     }
-    return std::clamp(rtt + 3 * jitter + 40, 80, 350);
+    return std::clamp(rtt + 3 * jitter + 60, 120, 350);
 }
 
 int IcomStream::retxRetryIntervalMs() const noexcept
 {
     int rtt = 0;
     int jitter = 0;
-    {
-        QMutexLocker lock(&m_countersMutex);
-        rtt = std::max(0, m_counters.rttMs);
-        jitter = std::max(0, m_counters.jitterMs);
-    }
+    effectiveRttJitter(rtt, jitter);
     return std::max(80, rtt + 2 * jitter);
+}
+
+int IcomStream::maxRetxRetries() const noexcept
+{
+    return m_config.role == Role::Audio ? 1 : 2;
 }
 
 int IcomStream::livenessTimeoutMs() const noexcept
 {
     int rtt = 0;
-    {
-        QMutexLocker lock(&m_countersMutex);
-        rtt = std::max(0, m_counters.rttMs);
-    }
+    int jitter = 0;
+    effectiveRttJitter(rtt, jitter);
     return std::clamp(10 * rtt + 15'000, 20'000, 30'000);
 }
 
@@ -917,59 +1025,44 @@ void IcomStream::requestDueRetransmits(qint64 nowMs)
     });
 
     const int retryInterval = retxRetryIntervalMs();
-    std::vector<quint16> dueSeqs;
-    dueSeqs.reserve(static_cast<std::size_t>(kMaxRetransmitSequences));
+    const int maxRetries = maxRetxRetries();
     quint16 cursor = next;
     int scanned = 0;
 
+    // Ask for each missing sequence in a bounded gap (1..kMaxRetransmitRun)
+    // using 16-byte single-seq type-1 packets sent twice on initial detection,
+    // matching Icom radios' client->radio ARQ expectations, then retry once
+    // after retryInterval if still missing.
     for (const quint16 held : heldKeys) {
-        while (cursor != held && scanned < kMaxRetransmitSequences) {
-            ++scanned;
-            auto it = m_retxState.find(cursor);
-            if (it == m_retxState.end()) {
-                m_retxState.insert(cursor, RetxState{nowMs, 0});
-                dueSeqs.push_back(cursor);
-            } else if (it->retries < kMaxRetxRetries
-                       && (nowMs - it->lastSentAtMs) >= retryInterval) {
-                it->lastSentAtMs = nowMs;
-                ++it->retries;
-                dueSeqs.push_back(cursor);
+        const int holeLen = static_cast<int>(static_cast<quint16>(held - cursor));
+        if (holeLen > 0 && holeLen <= kMaxRetransmitRun) {
+            for (int i = 0; i < holeLen && scanned < kMaxRetransmitSequences; ++i, ++scanned) {
+                const quint16 missingSeq = static_cast<quint16>(cursor + i);
+                auto it = m_retxState.find(missingSeq);
+                if (it == m_retxState.end()) {
+                    m_retxState.insert(missingSeq, RetxState{nowMs, 0});
+                    const auto req = buildRetransmitRequest(m_localSid, m_remoteSid, missingSeq);
+                    if (m_config.role == Role::Control) {
+                        sendRaw(req);
+                    } else {
+                        sendRawTwice(req);
+                    }
+                    QMutexLocker lock(&m_countersMutex);
+                    ++m_counters.retransmitsAsked;
+                } else if (it->retries < maxRetries
+                           && (nowMs - it->lastSentAtMs) >= retryInterval) {
+                    it->lastSentAtMs = nowMs;
+                    ++it->retries;
+                    sendRaw(buildRetransmitRequest(m_localSid, m_remoteSid, missingSeq));
+                    QMutexLocker lock(&m_countersMutex);
+                    ++m_counters.retransmitsAsked;
+                }
             }
-            cursor = static_cast<quint16>(cursor + 1);
         }
         if (scanned >= kMaxRetransmitSequences) {
             break;
         }
         cursor = static_cast<quint16>(held + 1);
-    }
-
-    if (dueSeqs.empty()) {
-        return;
-    }
-
-    std::vector<SeqRange> ranges;
-    ranges.push_back(SeqRange{dueSeqs.front(), dueSeqs.front()});
-    for (std::size_t i = 1; i < dueSeqs.size(); ++i) {
-        if (static_cast<quint16>(ranges.back().last + 1) == dueSeqs[i]) {
-            ranges.back().last = dueSeqs[i];
-        } else {
-            ranges.push_back(SeqRange{dueSeqs[i], dueSeqs[i]});
-        }
-    }
-
-    if (ranges.size() == 1 && ranges[0].first == ranges[0].last) {
-        sendRaw(buildRetransmitRequest(m_localSid, m_remoteSid, ranges[0].first));
-        QMutexLocker lock(&m_countersMutex);
-        ++m_counters.retransmitsAsked;
-        return;
-    }
-
-    for (std::size_t i = 0; i < ranges.size(); i += 2) {
-        const std::size_t chunk = std::min<std::size_t>(2, ranges.size() - i);
-        sendRaw(buildRetransmitRanges(m_localSid, m_remoteSid,
-                                      std::span<const SeqRange>(ranges.data() + i, chunk)));
-        QMutexLocker lock(&m_countersMutex);
-        ++m_counters.retransmitsAsked;
     }
 }
 

@@ -209,6 +209,25 @@ static void testLoginAndAuth()
               && parsedRel.status == 0 && parsedRel.authId == id,
           "control op reply decodes op, BE16 innerSeq, BE32 status, and authId");
 
+    auto deauthReply = buildAuth(1, 2, 0x0106, id, AuthKind::Deauth);
+    deauthReply[0x14] = 0x02;
+    const ControlOpReply parsedDeauth = parseControlOpReply(deauthReply);
+    check(parsedDeauth.valid && parsedDeauth.op == 0x01 && parsedDeauth.innerSeq == 0x0106
+              && parsedDeauth.status == 0 && parsedDeauth.authId == id,
+          "control op reply decodes Deauth (0x01) ACK cleanly");
+
+    auto failedDeauth = deauthReply;
+    failedDeauth[0x30] = failedDeauth[0x31] = failedDeauth[0x32] = failedDeauth[0x33] = 0xff;
+    const ControlOpReply parsedFailedDeauth = parseControlOpReply(failedDeauth);
+    check(parsedFailedDeauth.valid && parsedFailedDeauth.op == 0x01
+              && parsedFailedDeauth.status == 0xffffffffu,
+          "control op reply preserves nonzero BE32 status");
+
+    auto notAReply = deauthReply;
+    notAReply[0x14] = 0x01;
+    check(!parseControlOpReply(notAReply).valid,
+          "outbound request (0x14 == 0x01) is not mistaken for a control op reply");
+
     // BE32 status at 0x30 is decoded BEFORE requiring the full 96-byte login reply length.
     std::vector<std::uint8_t> shortBadCreds(kLenToken, 0);
     shortBadCreds[0] = static_cast<std::uint8_t>(kLenToken);
@@ -535,6 +554,11 @@ static void testRetransmit()
     auto back3 = parseRetransmitRequest(threePkt);
     check(back3.size() == 3 && back3[2].first == 0xFFFF && back3[2].last == 0x0001,
           "multi-range wrap round-trips");
+
+    auto wrapSingle = buildRetransmitRequest(1, 2, 0xFFFF);
+    check(wrapSingle.size() == kLenRetransmitOne && le16(wrapSingle, 0x06) == 0xFFFF,
+          "16-byte single-seq retransmit preserves 0xFFFF sequence");
+    check(kMaxRetransmitRun == 10, "bounded client->radio ARQ run matches 10-packet cap");
 }
 
 int main()

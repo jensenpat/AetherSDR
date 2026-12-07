@@ -189,6 +189,7 @@ private:
     std::atomic<bool> m_connected{false};
     std::atomic<bool> m_linkHealthy{false};
     bool m_failing = false;
+    bool m_stopping = false;
 
     std::uint16_t m_serialSendSeq = 0;
     std::uint16_t m_audioSendSeq = 1;

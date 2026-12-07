@@ -8,6 +8,7 @@
 #include <QMutexLocker>
 #include <QPointer>
 #include <QRandomGenerator>
+#include <QScopeGuard>
 #include <QThread>
 #include <QTimer>
 #include <QUdpSocket>
@@ -407,6 +408,14 @@ void IcomSession::cleanupDeadControlAssociation(const QHostAddress& host, quint1
 
 void IcomSession::stop()
 {
+    if (m_stopping) {
+        return;
+    }
+    m_stopping = true;
+    const auto clearStopping = qScopeGuard([this] { m_stopping = false; });
+    m_connected.store(false, std::memory_order_release);
+    m_linkHealthy.store(false, std::memory_order_release);
+
     for (QTimer** t : {&m_tokenTimer, &m_sleepWatchTimer, &m_txTimer,
                        &m_civTimeout, &m_civOpenRetry}) {
         if (*t) {
@@ -442,6 +451,7 @@ void IcomSession::stop()
             audio = m_audio;
             m_audio = nullptr;
         }
+        audio->disconnect(this);
         audio->stop();
         audio->deleteLater();
     }
@@ -456,17 +466,20 @@ void IcomSession::stop()
             serial = m_serial;
             m_serial = nullptr;
         }
+        serial->disconnect(this);
         serial->stop();
         serial->deleteLater();
     }
 
     // 3. Send AuthKind::Release (0x04), then AuthKind::Deauth (0x01), then type 5 on control.
     if (m_control) {
+        m_control->disconnect(this);
         if (controlLocalAddrLost && (m_authOk.load(std::memory_order_acquire) || shouldRelease)) {
             cleanupDeadControlAssociation(m_control->remoteHost(), m_control->remotePort(),
                                           shouldRelease);
         } else if (m_control->isReady() && !controlLocalAddrLost) {
-            const bool waitForReplies = m_control->hasLiveSocket() && m_control->isLinkHealthy();
+            const bool waitForReplies = m_control->hasControlOpWaitTransport()
+                && m_control->isLinkHealthy();
             const int rttMs = std::max(0, m_control->counters().rttMs);
             const int opWaitMs = std::clamp(std::max(250, 2 * rttMs + 100), 250, 600);
 
@@ -536,7 +549,7 @@ void IcomSession::stop()
 
 void IcomSession::fail(const QString& reason)
 {
-    if (m_failing) {
+    if (m_failing || m_stopping) {
         return;
     }
     if (!m_connected.load(std::memory_order_acquire) && reason.isEmpty()) {
@@ -605,7 +618,7 @@ void IcomSession::onControlReady()
 
 void IcomSession::onControlPayload(const QByteArray& packet)
 {
-    if (m_failing) {
+    if (m_failing || m_stopping) {
         return;
     }
     const auto pkt = asSpan(packet);
@@ -899,6 +912,18 @@ void IcomSession::openMediaStreams()
                           << kAudioRateHz << "Hz; clamping. Changing the rate "
                              "requires re-deriving kAudioSplitLarge/Small.";
         m_params.sampleRateHz = kAudioRateHz;
+    }
+
+    if (m_control) {
+        const IcomStream::Counters controlStats = m_control->counters();
+        if (controlStats.rttMs >= 0) {
+            if (m_serial) {
+                m_serial->setFallbackRtt(controlStats.rttMs, controlStats.jitterMs);
+            }
+            if (m_audio) {
+                m_audio->setFallbackRtt(controlStats.rttMs, controlStats.jitterMs);
+            }
+        }
     }
 
     m_serial->beginHandshake();
