@@ -326,6 +326,42 @@ struct IcomCivBackendTestAccess {
         }
         return out;
     }
+    static bool meterVisible(const IcomCivBackend& b, MeterId id)
+    {
+        return b.m_meters.isVisible(id);
+    }
+    static int meterPollIntervalMs(const IcomCivBackend& b, MeterId id)
+    {
+        return b.m_meters.pollIntervalMs(id);
+    }
+    static void noteUserMeterGuard(IcomCivBackend& b)
+    {
+        b.m_meters.noteUserCommand(b.nowMs());
+    }
+    static void queuePttRead(IcomCivBackend& b)
+    {
+        const auto frame = buildFrameSub(b.m_session->civAddress(), cmd::kControl, control::kPtt);
+        b.queueRead(frame, "ptt", IcomCivScheduler::Priority::Ptt);
+        b.pumpCiv(b.nowMs());
+    }
+    static void traceOutbound(IcomCivBackend& b, std::span<const std::uint8_t> frame)
+    {
+        b.traceCiv(true, frame, false);
+    }
+    static bool hasPendingPttIntent(const IcomCivBackend& b)
+    {
+        return b.m_pendingPttIntent.has_value();
+    }
+    static bool audioGateOpen(const IcomCivBackend& b)
+    {
+        return b.txAudioGateOpen();
+    }
+    static void queueRfPowerRead(IcomCivBackend& b)
+    {
+        const auto frame = cmdReadLevel(b.m_session->civAddress(), level::kRfPower);
+        b.queueRead(frame, b.semanticKey(frame), IcomCivScheduler::Priority::Control);
+        b.pumpCiv(b.nowMs());
+    }
 };
 
 }  // namespace AetherSDR::icom
@@ -2438,6 +2474,12 @@ void testTraceTags()
     check(tx.contains(QLatin1String("cmd=14")) && tx.contains(QLatin1String("sub=01")),
           "a TX frame decodes its tag past the envelope");
 
+    const auto bareAntennaRead = cmdReadRxAntenna(0xB6);
+    Access::traceOutbound(backend, bareAntennaRead);
+    const QString bareAnt = lastLine(QStringLiteral("TX -> fe fe b6 e0 12 fd"));
+    check(bareAnt.contains(QLatin1String("cmd=12")) && !bareAnt.contains(QLatin1String("sub=")),
+          "a 1-byte TX command does not log the 0xFD terminator as sub=fd");
+
     qInstallMessageHandler(g_previous);
     QLoggingCategory::setFilterRules(QString());
 }
@@ -3158,6 +3200,184 @@ void testStage2bControlsRepeatersAndMeters()
     }
 }
 
+static QStringList g_schedulerWarnings;
+static QtMessageHandler g_schedulerPrevious = nullptr;
+static void captureSchedulerWarnings(QtMsgType type, const QMessageLogContext& ctx, const QString& msg)
+{
+    if (type == QtWarningMsg && ctx.category
+        && std::strcmp(ctx.category, "aether.icom.scheduler") == 0) {
+        g_schedulerWarnings << msg;
+        return;
+    }
+    if (g_schedulerPrevious) {
+        g_schedulerPrevious(type, ctx, msg);
+    }
+}
+
+void testTxMeterImmediateDispatchCompGateUnkeyZeroAndStalePtt()
+{
+    // 1. Immediate TX meter dispatch on 1C 00 01 confirmation with 0 ms user-guard delay,
+    //    and Comp (15 14) visibility dynamically gated on m_compEnable.
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-7300MK2");
+        Access::sessionConnected(backend);
+        Access::deliver(backend, frame(cmd::kReadId, 0, {0xB6}));
+        check(!Access::meterVisible(backend, MeterId::Comp),
+              "Comp meter starts hidden on connect while speech processor is off");
+
+        Access::forget(backend);
+        Access::noteUserMeterGuard(backend);
+        backend.setKeying(true, authority.operation);
+        Access::deliver(backend, frame(kCivOk, {}, {}));
+        Access::forgetSent(backend);
+
+        // Deliver 1C 00 01 confirmation while user guard would still be active.
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        const auto txFrames = Access::issued(backend);
+        check(any(txFrames, [](const CivFrame& f) {
+                  return f.cmd == cmd::kMeter && f.hasSub && f.sub == meter::kPower;
+              }),
+              "1C 00 01 confirmation immediately dispatches 15 11 Po poll with 0 ms guard delay");
+        check(!any(txFrames, [](const CivFrame& f) {
+                  return f.cmd == cmd::kMeter && f.hasSub && f.sub == meter::kComp;
+              }),
+              "15 14 Comp poll is skipped when speech processor is off");
+
+        // Enabling speech processor via 16 44 01 enables Comp polling; 16 44 00 disables it again.
+        Access::deliver(backend, frame(cmd::kFunction, func::kCompressor, {0x01}));
+        check(Access::meterVisible(backend, MeterId::Comp),
+              "16 44 01 readback makes Comp meter visible");
+        Access::forget(backend);
+        Access::meterTick(backend);
+        check(any(Access::issued(backend), [](const CivFrame& f) {
+                  return f.cmd == cmd::kMeter && f.hasSub && f.sub == meter::kComp;
+              }),
+              "15 14 Comp poll resumes when speech processor is enabled");
+
+        Access::deliver(backend, frame(cmd::kFunction, func::kCompressor, {0x00}));
+        check(!Access::meterVisible(backend, MeterId::Comp),
+              "16 44 00 readback hides Comp meter again");
+    }
+
+    // 2. Link RTT propagates from onLinkTick() to MeterPoller adaptive TX cadence.
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::setControlMetrics(backend, 10, 1);
+        Access::linkTick(backend);
+        check(Access::meterPollIntervalMs(backend, MeterId::Power) == 80
+                  && Access::meterPollIntervalMs(backend, MeterId::Id) == 250,
+              "onLinkTick propagates 10 ms LAN RTT to 80 ms Po cadence and 250 ms Id");
+        Access::setControlMetrics(backend, 95, 5);
+        Access::linkTick(backend);
+        check(Access::meterPollIntervalMs(backend, MeterId::Power) == 200
+                  && Access::meterPollIntervalMs(backend, MeterId::Swr) == 200
+                  && Access::meterPollIntervalMs(backend, MeterId::Alc) == 200,
+              "onLinkTick propagates 95 ms WAN RTT to 200 ms Po/SWR/ALC cadence");
+    }
+
+    // 3. Universal unkey TX:FWDPWR zeroing across native-watt Icom models (not only IC-9700).
+    for (const char* modelName : {"IC-7300MK2", "IC-705"}) {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, modelName);
+        QSignalSpy meterSpy(&backend, &IRadioBackend::meterUpdate);
+
+        // Client-requested unkey clears TX:FWDPWR immediately.
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x01, 0x43}));
+        meterSpy.clear();
+        backend.setKeying(false, authority.operation);
+        bool clearedOnClientUnkey = false;
+        for (const auto& call : meterSpy) {
+            if (call.at(0).toString() == QLatin1String("TX:FWDPWR")
+                && call.at(1).toDouble() == 0.0) {
+                clearedOnClientUnkey = true;
+            }
+        }
+        check(clearedOnClientUnkey,
+              "client unkey zeros TX:FWDPWR on native-watt Icom models");
+
+        // Radio-reported unkey also clears TX:FWDPWR.
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x01, 0x43}));
+        meterSpy.clear();
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x00}));
+        bool clearedOnRadioUnkey = false;
+        for (const auto& call : meterSpy) {
+            if (call.at(0).toString() == QLatin1String("TX:FWDPWR")
+                && call.at(1).toDouble() == 0.0) {
+                clearedOnRadioUnkey = true;
+            }
+        }
+        check(clearedOnRadioUnkey,
+              "radio-reported unkey zeros TX:FWDPWR on native-watt Icom models");
+    }
+
+    // 4. Pre-unkey stale 1C 00 01 suppression vs real post-unkey KEYED safety warning,
+    //    and downgraded stale CI-V completion log level.
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-7300MK2");
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        Access::forget(backend);
+
+        QSignalSpy transmitSpy(&backend, &IRadioBackend::transmitChanged);
+        g_schedulerWarnings.clear();
+        g_schedulerPrevious = qInstallMessageHandler(captureSchedulerWarnings);
+
+        // Periodic 1C 00 poll is in flight when Emergency 1C 00 00 unkey displaces it.
+        Access::queuePttRead(backend);
+        backend.setKeying(false, authority.operation);
+
+        // Pre-unkey reply 1C 00 01 arrives BEFORE 1C 00 00's FB ack (Observation::Stale).
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        check(g_schedulerWarnings.isEmpty(),
+              "stale pre-unkey 1C 00 01 reply does not emit false KEYED-after-unkey warning");
+        check(Access::hasPendingPttIntent(backend) && !Access::audioGateOpen(backend),
+              "suppressed pre-unkey 1C 00 01 preserves unkey intent and keeps TX audio gated off");
+        check(transmitSpy.isEmpty(),
+              "suppressed pre-unkey 1C 00 01 does not republish spurious keyed edge");
+
+        // Now 1C 00 00 gets FB ack and the post-unkey confirmation read 1C 00 dispatches.
+        // If the radio STILL answers 1C 00 01 (Observation::Accepted), the real safety warning fires.
+        Access::deliver(backend, frame(kCivOk, {}, {}));
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        const bool realWarningFired = std::any_of(
+            g_schedulerWarnings.cbegin(), g_schedulerWarnings.cend(), [](const QString& w) {
+                return w.contains(QLatin1String("radio reports KEYED after an unkey request"));
+            });
+        check(realWarningFired && !Access::hasPendingPttIntent(backend)
+                  && transmitSpy.count() == 1
+                  && transmitSpy.last().at(0).value<TransmitDelta>().mox == true,
+              "real post-unkey 1C 00 01 still emits safety warning and republishes radio truth");
+
+        // Superseded non-PTT CI-V completion (normal slider drag) is downgraded below QtWarningMsg.
+        g_schedulerWarnings.clear();
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x00}));
+        Access::forget(backend);
+        Access::queueRfPowerRead(backend);
+        backend.setTxPower(50);
+        const auto raw = encodeLevel(percentToLevelRaw(25));
+        Access::deliver(backend, frame(cmd::kLevel, level::kRfPower, {raw[0], raw[1]}));
+        const bool staleWarned = std::any_of(
+            g_schedulerWarnings.cbegin(), g_schedulerWarnings.cend(), [](const QString& w) {
+                return w.contains(QLatin1String("suppressed stale CI-V completion"));
+            });
+        check(!staleWarned,
+              "suppressed stale CI-V completion is logged at debug, not warning");
+
+        qInstallMessageHandler(g_schedulerPrevious);
+        g_schedulerPrevious = nullptr;
+    }
+}
+
 int main(int argc, char** argv)
 {
     TestSettingsProfile profile(QStringLiteral("icom-backend-seam-test"));
@@ -3228,6 +3448,7 @@ int main(int argc, char** argv)
     testStage2bTransportAndHostname();
     testStage2bSchedulerPttAndTransceive();
     testStage2bControlsRepeatersAndMeters();
+    testTxMeterImmediateDispatchCompGateUnkeyZeroAndStalePtt();
 
     if (g_failures == 0) {
         std::printf("icom_backend_seam_test: all checks passed\n");

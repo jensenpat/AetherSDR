@@ -206,7 +206,7 @@ private:
     void publishModeState();
     void publishModeList();
     void publishMeterDefs();
-    void clearDerivedForwardPower();
+    void clearForwardPower();
     bool refuseKeyingInReceiveOnlyMode();
     void sendUserCommand(const std::vector<std::uint8_t>& frame,
                          const std::optional<TxCoordinator::Command>& command = {},

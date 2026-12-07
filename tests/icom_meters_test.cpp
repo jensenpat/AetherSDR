@@ -199,9 +199,13 @@ static void testSpecs()
     const MeterSpec* vd = meterSpecFor(MeterId::Vd);
     check(vd && vd->when == MeterWhen::Always && vd->intervalMs == 2000,
           "Vd polls every 2 s across RX and TX");
+    const MeterSpec* po = meterSpecFor(MeterId::Power);
+    const MeterSpec* alc = meterSpecFor(MeterId::Alc);
+    check(po && swr && alc && po->intervalMs == 80 && swr->intervalMs == 80 && alc->intervalMs == 80,
+          "Po, SWR, and ALC default to 80 ms LAN TX cadence");
     const MeterSpec* id = meterSpecFor(MeterId::Id);
-    check(id && id->when == MeterWhen::TxOnly && id->intervalMs == 200,
-          "Id polls at TX safety cadence");
+    check(id && id->when == MeterWhen::TxOnly && id->intervalMs == 250,
+          "Id polls at 250 ms TX cadence");
     const MeterSpec* compSql = meterSpecFor(MeterId::CompositeSquelch);
     check(compSql && compSql->cmd == cmd::kMeter && compSql->sub == kCompositeSquelchSub
               && compSql->when == MeterWhen::RxOnly
@@ -376,6 +380,80 @@ static void testPolledTxMeterMinimumHold()
     p.setTransmitting(true);
     check(p.shouldPublish(MeterId::Swr, 0, 2300, true),
           "a new keyed interval never inherits the previous transmission's hold");
+}
+
+static void testPollerTxImmediateAndAdaptiveCadence()
+{
+    // Entering TX clears the user-command guard so the first Po/SWR/ALC poll
+    // dispatches immediately on PTT confirmation with 0 ms delay.
+    MeterPoller p;
+    p.setVisible(MeterId::SMeter, true);
+    p.setVisible(MeterId::Power, true);
+    p.setVisible(MeterId::Swr, true);
+    p.setVisible(MeterId::Alc, true);
+    p.setVisible(MeterId::Id, true);
+    p.setVisible(MeterId::Vd, true);
+
+    p.noteUserCommand(1000);
+    check(p.due(1000).empty(), "RX metering yields during user guard before TX confirm");
+    p.setTransmitting(true);
+    const auto immediateTx = p.due(1000);
+    check(immediateTx.size() == 5 && immediateTx[0] == MeterId::Power
+              && immediateTx[1] == MeterId::Swr && immediateTx[2] == MeterId::Alc
+              && immediateTx[3] == MeterId::Id && immediateTx[4] == MeterId::Vd,
+          "setTransmitting(true) clears user guard and polls TX meters immediately at 0 ms");
+    for (const MeterId id : immediateTx) {
+        p.markAnswered(id, 1000);
+    }
+
+    // Default/LAN RTT (unset or 10 ms): Po/SWR/ALC poll every 80 ms, Id every 250 ms, Vd every 2000 ms.
+    check(p.pollIntervalMs(MeterId::Power) == 80 && p.pollIntervalMs(MeterId::Swr) == 80
+              && p.pollIntervalMs(MeterId::Alc) == 80,
+          "unset RTT defaults Po/SWR/ALC to 80 ms");
+    check(p.due(1079).empty(), "LAN TX fast meters wait full 80 ms interval");
+    const auto lanDue = p.due(1080);
+    check(lanDue.size() == 3 && lanDue[0] == MeterId::Power
+              && lanDue[1] == MeterId::Swr && lanDue[2] == MeterId::Alc,
+          "LAN Po/SWR/ALC become due at +80 ms while Id waits out 250 ms");
+    for (const MeterId id : lanDue) {
+        p.markAnswered(id, 1080);
+    }
+    const auto preIdDue = p.due(1249);
+    check(!contains(preIdDue, MeterId::Id), "Id waits full 250 ms");
+    for (const MeterId id : preIdDue) {
+        p.markAnswered(id, 1249);
+    }
+    const auto idDue = p.due(1250);
+    check(contains(idDue, MeterId::Id) && !contains(idDue, MeterId::Vd),
+          "Id becomes due at +250 ms while Vd stays at 2000 ms");
+    for (const MeterId id : idDue) {
+        p.markAnswered(id, 1250);
+    }
+
+    // RTT-adaptive TX cadence: 11 ms LAN -> 82 ms, 30 ms Wi-Fi -> 120 ms, 95 ms WAN -> 200 ms.
+    p.setLinkRttMs(11);
+    check(p.pollIntervalMs(MeterId::Power) == 82 && p.pollIntervalMs(MeterId::Swr) == 82
+              && p.pollIntervalMs(MeterId::Alc) == 82 && p.pollIntervalMs(MeterId::Id) == 250,
+          "11 ms LAN scales Po/SWR/ALC to 82 ms and keeps Id at 250 ms");
+    p.setLinkRttMs(30);
+    check(p.pollIntervalMs(MeterId::Power) == 120, "30 ms Wi-Fi scales Po/SWR/ALC to 120 ms");
+    p.setLinkRttMs(95);
+    check(p.pollIntervalMs(MeterId::Power) == 200 && p.pollIntervalMs(MeterId::Swr) == 200
+              && p.pollIntervalMs(MeterId::Alc) == 200 && p.pollIntervalMs(MeterId::Vd) == 2000,
+          "95 ms WAN clamps Po/SWR/ALC to 200 ms while Vd remains 2000 ms");
+
+    const auto wanStart = p.due(2000);
+    for (const MeterId id : wanStart) {
+        p.markAnswered(id, 2000);
+    }
+    check(p.due(2199).empty(), "WAN TX fast meters wait full 200 ms interval");
+    const auto wanDue = p.due(2200);
+    check(wanDue.size() == 3 && wanDue[0] == MeterId::Power
+              && wanDue[1] == MeterId::Swr && wanDue[2] == MeterId::Alc,
+          "WAN Po/SWR/ALC become due at +200 ms");
+
+    p.reset();
+    check(p.pollIntervalMs(MeterId::Power) == 80, "reset restores default unset-RTT interval");
 }
 
 // ---------------------------------------------------------------------------
@@ -1011,6 +1089,7 @@ int main()
     testPollerUserGuard();
     testPollerVisibilityIsImmediate();
     testPolledTxMeterMinimumHold();
+    testPollerTxImmediateAndAdaptiveCadence();
     testModelTable();
     testUnknownModelIsConservative();
     testCapabilityProfiles();

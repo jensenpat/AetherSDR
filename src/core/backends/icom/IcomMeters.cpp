@@ -83,17 +83,17 @@ constexpr std::array<MeterSpec, 9> kAllSpecs{{
     {MeterId::SMeter,   meter::kSMeter,   "SLC", "LEVEL",   "dBm",  -140.0,  -10.0,
      MeterWhen::RxOnly, 100, cmd::kMeter},
     {MeterId::Power,    meter::kPower,    "TX",  "FWDPWR",  "Watts",   0.0,   12.0,
-     MeterWhen::TxOnly, 200, cmd::kMeter},
+     MeterWhen::TxOnly, 80, cmd::kMeter},
     {MeterId::Swr,      meter::kSwr,      "TX",  "SWR",     "SWR",     1.0,    6.4,
-     MeterWhen::TxOnly, 200, cmd::kMeter},
+     MeterWhen::TxOnly, 80, cmd::kMeter},
     {MeterId::Alc,      meter::kAlc,      "TX",  "ALC",     "Percent", 0.0,  100.0,
-     MeterWhen::TxOnly, 200, cmd::kMeter},
+     MeterWhen::TxOnly, 80, cmd::kMeter},
     {MeterId::Comp,     meter::kComp,     "TX",  "COMPPEAK","dB",      0.0,   25.5,
      MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Vd,       meter::kVd,       "RAD", "+13.8A",  "Volts",   0.0,   16.0,
      MeterWhen::Always, 2000, cmd::kMeter},
     {MeterId::Id,       meter::kId,       "RAD", "PACURRENT","Amps",   0.0,    4.0,
-     MeterWhen::TxOnly, 200, cmd::kMeter},
+     MeterWhen::TxOnly, 250, cmd::kMeter},
     {MeterId::Overflow, meter::kOverflow, "RAD", "OVF",     "Percent", 0.0,    1.0,
      MeterWhen::RxOnly, 500, cmd::kMeter},
     {MeterId::CompositeSquelch, kCompositeSquelchSub, "SLC", "SQLCOMP", "Bool", 0.0, 1.0,
@@ -325,6 +325,9 @@ void MeterPoller::setTransmitting(bool tx) noexcept
         return;
     }
     m_transmitting = tx;
+    if (tx) {
+        clearUserGuard();
+    }
     resetMinimumHolds();
     const MeterWhen activated = tx ? MeterWhen::TxOnly : MeterWhen::RxOnly;
     for (const auto& spec : kAllSpecs) {
@@ -334,6 +337,20 @@ void MeterPoller::setTransmitting(bool tx) noexcept
             s.nextDueMs = 0;
         }
     }
+}
+
+int MeterPoller::pollIntervalMs(MeterId id) const noexcept
+{
+    if (id == MeterId::Power || id == MeterId::Swr || id == MeterId::Alc) {
+        if (m_linkRttMs < 0) {
+            return kTxFastMinIntervalMs;
+        }
+        const std::int64_t adaptive = std::int64_t{m_linkRttMs} * 2 + 60;
+        return static_cast<int>(std::clamp<std::int64_t>(
+            adaptive, kTxFastMinIntervalMs, kTxFastMaxIntervalMs));
+    }
+    const MeterSpec* spec = meterSpecFor(id);
+    return spec ? spec->intervalMs : 200;
 }
 
 bool MeterPoller::shouldPublish(MeterId id, int raw, std::int64_t nowMs,
@@ -417,11 +434,10 @@ std::vector<MeterId> MeterPoller::due(std::int64_t nowMs)
 
 void MeterPoller::markAnswered(MeterId id, std::int64_t nowMs)
 {
-    const MeterSpec* spec = meterSpecFor(id);
     State& s = stateFor(id);
     s.inFlight = false;
-    s.nextDueMs = nowMs + (spec ? spec->intervalMs : 200);
-    stateFor(id).answeredAtMs = nowMs;
+    s.nextDueMs = nowMs + pollIntervalMs(id);
+    s.answeredAtMs = nowMs;
 }
 
 std::int64_t MeterPoller::lastReadingAtMs(MeterId id) const
@@ -431,9 +447,11 @@ std::int64_t MeterPoller::lastReadingAtMs(MeterId id) const
 
 void MeterPoller::reset() noexcept
 {
-    for (auto& s : m_state)
+    for (auto& s : m_state) {
         s = State{};
+    }
     m_transmitting = false;
+    m_linkRttMs = -1;
     m_quietUntilMs = 0;
 }
 

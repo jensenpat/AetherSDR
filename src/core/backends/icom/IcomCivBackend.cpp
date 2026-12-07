@@ -1160,6 +1160,7 @@ void IcomCivBackend::disconnectRadio()
     m_lanOutputReadStartedAt.reset();
     m_lanOutputUnknownWarned = false;
     m_lastScopeRejectionWarningAt.reset();
+    m_compEnable = false;
     m_meters.reset();
     if (m_civPaceTimer) {
         m_civPaceTimer->stop();
@@ -1715,6 +1716,7 @@ void IcomCivBackend::onSessionConnected(const QString& deviceName)
     m_repeaterTsqlOn.reset();
     m_basicTsqlRequestedMode.clear();
     m_squelchOpen = false;
+    m_compEnable = false;
     m_dualControlPollPhase = 0;
     m_scope = ScopeDecoder{};
     m_scopeCal = ScopeCalibration{};
@@ -1761,7 +1763,7 @@ void IcomCivBackend::onSessionConnected(const QString& deviceName)
     m_meters.setVisible(MeterId::Power, true);
     m_meters.setVisible(MeterId::Swr, true);
     m_meters.setVisible(MeterId::Alc, true);
-    m_meters.setVisible(MeterId::Comp, true);
+    m_meters.setVisible(MeterId::Comp, m_compEnable);
 
     m_meterTimer = new QTimer(this);
     connect(m_meterTimer, &QTimer::timeout, this, &IcomCivBackend::onMeterTick);
@@ -3006,7 +3008,7 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
         pumpCiv(frameAtMs);
     });
     if (observation == IcomCivScheduler::Observation::Stale && !isPttState) {
-        qCWarning(lcIcomScheduler)
+        qCDebug(lcIcomScheduler)
             << "suppressed stale CI-V completion" << frame.cmd << frame.sub;
         return;
     }
@@ -3584,7 +3586,8 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
         }
         case func::kCompressor: {
             m_compEnable = (v != 0);
-            TransmitDelta t; t.speechProcEnable = (v != 0);
+            m_meters.setVisible(MeterId::Comp, m_compEnable);
+            TransmitDelta t; t.speechProcEnable = m_compEnable;
             emit transmitChanged(t);
             return;
         }
@@ -4178,6 +4181,15 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
                         << "reported" << keyed << "intent" << *m_pendingPttIntent;
                     return;
                 }
+                const bool stalePreUnkeyRead = !*m_pendingPttIntent
+                    && !confirmsIntent
+                    && observation == IcomCivScheduler::Observation::Stale
+                    && frameAtMs < m_pendingPttUntilMs;
+                if (stalePreUnkeyRead) {
+                    qCDebug(lcIcomScheduler)
+                        << "suppressed stale pre-unkey PTT readback during unkey confirmation";
+                    return;
+                }
                 if (!confirmsIntent && !*m_pendingPttIntent) {
                     qCWarning(lcIcomScheduler)
                         << "radio reports KEYED after an unkey request; "
@@ -4219,6 +4231,16 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
             m_keyed = keyed;
             m_civScheduler.setTxActive(m_keyed || m_tuning);
             m_meters.setTransmitting(m_keyed);
+            if (m_keyed) {
+                m_lastPttPollMs = frameAtMs;
+                if (m_session) {
+                    const std::uint8_t addr = m_session->civAddress();
+                    for (const std::uint8_t rxSub : {meter::kSMeter, meter::kSquelchStatus,
+                                                     meter::kCompositeSquelch, meter::kOverflow}) {
+                        m_civScheduler.cancelQueued(semanticKey(cmdReadMeter(addr, rxSub)));
+                    }
+                }
+            }
             if (wasKeyed && !m_keyed && !m_monitorConfirmedOff) {
                 m_txSpeakerMuteUntilMs = std::max(m_txSpeakerMuteUntilMs,
                                                   frameAtMs + kTxMoniTailMs);
@@ -4231,7 +4253,7 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
                 m_txResampler->reset();
             }
             if (!m_keyed) {
-                clearDerivedForwardPower();
+                clearForwardPower();
             }
             TransmitDelta t;
             t.mox = m_keyed;
@@ -4250,6 +4272,9 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
                               IcomCivScheduler::Priority::Control);
                 }
                 pumpCiv(frameAtMs);
+            }
+            if (m_keyed) {
+                onMeterTick();
             }
             return;
         }
@@ -5169,15 +5194,19 @@ void IcomCivBackend::sendUserCommand(const std::vector<std::uint8_t>& frame,
         updateReadPipelineWidth();
     }
     m_civScheduler.setInteractiveQuietUntil(now, kInteractiveQuietWindowMs);
-    m_meters.noteUserCommand(now);
     const std::string key = semanticKey(frame);
     const std::optional<CivFrame> parsed = parseFrame(frame);
     if (parsed) {
         noteControlScheduled(parsed->cmd, parsed->sub, parsed->hasSub);
     }
-    const bool failSafeUnkey = parsed && parsed->cmd == cmd::kControl
+    const bool isPttCommand = parsed && parsed->cmd == cmd::kControl
         && parsed->hasSub && parsed->sub == control::kPtt
-        && !parsed->data.empty() && parsed->data.front() == 0;
+        && !parsed->data.empty();
+    const bool failSafeUnkey = isPttCommand && parsed->data.front() == 0;
+    const bool isPttKeyOn = isPttCommand && parsed->data.front() != 0;
+    if (!isPttKeyOn) {
+        m_meters.noteUserCommand(now);
+    }
     queueWrite(frame, key, failSafeUnkey ? IcomCivScheduler::Priority::Emergency
                                         : IcomCivScheduler::Priority::Operator,
                true, true, command, requiredTxReceiver);
@@ -6040,6 +6069,7 @@ void IcomCivBackend::setRadioDialLock(bool locked)
 void IcomCivBackend::setSpeechProcessor(bool on, int level)
 {
     m_compEnable = on;
+    m_meters.setVisible(MeterId::Comp, m_compEnable);
     const int maximum = m_model
         ? profileFor(*m_model).speechProcessorLevelMaximum : 2;
     m_compLevel = std::clamp(level, 0, maximum);
@@ -6655,7 +6685,7 @@ void IcomCivBackend::applyKeying(bool key, const std::optional<TxCoordinator::Co
     sendUserCommand(cmdSetPtt(m_session ? m_session->civAddress() : 0xA4, key),
                     command);
     if (!key) {
-        clearDerivedForwardPower();
+        clearForwardPower();
     }
     if (!key && m_session) {
         m_session->flushTxAudio();
@@ -6668,11 +6698,9 @@ void IcomCivBackend::applyKeying(bool key, const std::optional<TxCoordinator::Co
     }
 }
 
-void IcomCivBackend::clearDerivedForwardPower()
+void IcomCivBackend::clearForwardPower()
 {
-    if (!m_model
-        || profileFor(*m_model).meters.powerConversion
-            != MeterCalibrationProfile::PowerConversion::RelativePercentOfBandRating) {
+    if (!m_model) {
         return;
     }
 
@@ -7202,9 +7230,10 @@ QVariantList IcomCivBackend::meterMap() const
         } else if (m.id == MeterId::Id) {
             high = profile.meters.currentFullScaleAmps;
         }
+        const int pollMs = m_meters.pollIntervalMs(m.id);
         r.insert(QStringLiteral("unit"), unit);
         r.insert(QStringLiteral("range"), QStringLiteral("%1..%2").arg(m.low).arg(high));
-        r.insert(QStringLiteral("pollMs"), m.intervalMs);
+        r.insert(QStringLiteral("pollMs"), pollMs);
         r.insert(QStringLiteral("when"),
                  m.when == MeterWhen::RxOnly   ? QStringLiteral("rx-only")
                  : m.when == MeterWhen::TxOnly ? QStringLiteral("tx-only")
@@ -7219,7 +7248,7 @@ QVariantList IcomCivBackend::meterMap() const
                      ? (m.when == MeterWhen::TxOnly
                             ? QStringLiteral("IDLE — transmit-only, correct while receiving")
                             : QStringLiteral("NEVER FED — defined and no reading has ever arrived"))
-                 : age > 5 * m.intervalMs
+                 : age > 5 * pollMs
                      ? QStringLiteral("STALE — last reading is far older than its own poll interval")
                      : QStringLiteral("LIVE"));
         out.append(r);
@@ -7513,13 +7542,16 @@ void IcomCivBackend::traceCiv(bool outbound, std::span<const std::uint8_t> frame
         m_civTrace.pop_front();
 
     if (lcIcomCiv().isDebugEnabled()) {
-        const int cmdIdx = outbound ? 4 : 0;
+        const std::size_t cmdIdx = outbound ? 4 : 0;
+        const std::size_t endIdx = (outbound && !frame.empty() && frame.back() == kCivEom)
+            ? frame.size() - 1
+            : frame.size();
         QString tag;
-        if (frame.size() > static_cast<std::size_t>(cmdIdx)) {
+        if (endIdx > cmdIdx) {
             const std::uint8_t c = frame[cmdIdx];
             tag = QStringLiteral(" cmd=%1").arg(c, 2, 16, QLatin1Char('0'));
-            if (frame.size() > static_cast<std::size_t>(cmdIdx) + 1
-                && commandHasSubcommand(c)) {
+            if (endIdx > cmdIdx + 1 && commandHasSubcommand(c)
+                && frame[cmdIdx + 1] != kCivEom) {
                 tag += QStringLiteral(" sub=%1")
                            .arg(frame[cmdIdx + 1], 2, 16, QLatin1Char('0'));
             }
@@ -8251,6 +8283,7 @@ void IcomCivBackend::onLinkTick()
     out.jitterMs = s.control.jitterMs;
 
     m_civScheduler.setLinkMetrics(s.control.rttMs, s.control.jitterMs);
+    m_meters.setLinkRttMs(s.control.rttMs);
 
     m_link = out;
     updateReadPipelineWidth();

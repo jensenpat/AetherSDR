@@ -104,6 +104,9 @@ public:
     void setTransmitting(bool tx) noexcept;
     [[nodiscard]] bool isTransmitting() const noexcept { return m_transmitting; }
 
+    void setLinkRttMs(int rttMs) noexcept { m_linkRttMs = rttMs; }
+    [[nodiscard]] int pollIntervalMs(MeterId id) const noexcept;
+
     [[nodiscard]] bool shouldPublish(MeterId id, int raw, std::int64_t nowMs,
                                      bool holdIsolatedMinimums);
 
@@ -114,12 +117,15 @@ public:
     [[nodiscard]] std::int64_t lastReadingAtMs(MeterId id) const;
 
     void noteUserCommand(std::int64_t nowMs) noexcept { m_quietUntilMs = nowMs + kUserGuardMs; }
+    void clearUserGuard() noexcept { m_quietUntilMs = 0; }
 
     void reset() noexcept;
 
     static constexpr int kUserGuardMs = 80;
     static constexpr int kInFlightTimeoutMs = 1500;
     static constexpr int kMinimumConfirmationMs = 200;
+    static constexpr int kTxFastMinIntervalMs = 80;
+    static constexpr int kTxFastMaxIntervalMs = 200;
 
 private:
     struct State {
@@ -138,6 +144,7 @@ private:
     static constexpr std::size_t kMeterCount = 9;
     std::array<State, kMeterCount> m_state{};
     bool m_transmitting = false;
+    int m_linkRttMs = -1;
     std::int64_t m_quietUntilMs = 0;
 };
 
