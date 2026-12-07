@@ -188,7 +188,7 @@ constexpr std::array<FeatureEvidence, 5> kIc7110Evidence{{
      "IC-7110 A7894-4J: 16 59 reads or sets Dualwatch"},
 }};
 
-constexpr std::array<FeatureEvidence, 6> kDualReceiverEvidence{{
+constexpr std::array<FeatureEvidence, 7> kDualReceiverEvidence{{
     {IcomFeature::Core, EvidenceKind::OfficialGuide,
      "IC-7610 A7380-7EX-4; IC-7760 A7788-8EX-2, 25/26/29 and 1C 00/03"},
     {IcomFeature::Scope, EvidenceKind::OfficialGuide,
@@ -206,7 +206,7 @@ constexpr std::array<FeatureEvidence, 6> kDualReceiverEvidence{{
 }};
 constexpr std::array<std::string_view, 9> kDualReceiverModes{
     "LSB", "USB", "CW", "CWR", "AM", "FM", "DIGL", "DIGU", "DFM"};
-constexpr std::array<FeatureEvidence, 6> kIc785xEvidence{{
+constexpr std::array<FeatureEvidence, 7> kIc785xEvidence{{
     {IcomFeature::Core, EvidenceKind::OfficialGuide,
      "IC-7850/7851 instruction manual edition 3, 25/26/29 and 1C 00/03"},
     {IcomFeature::Scope, EvidenceKind::OfficialGuide,
