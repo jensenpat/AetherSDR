@@ -21,13 +21,17 @@ struct CurvePoint {
 [[nodiscard]] std::span<const CurvePoint> powerCurveIc705();
 [[nodiscard]] std::span<const CurvePoint> powerCurveIc9700();
 [[nodiscard]] std::span<const CurvePoint> powerCurveIc7300Mk2();
+[[nodiscard]] std::span<const CurvePoint> powerCurveIc7851();
 [[nodiscard]] double derivedPowerWatts(double relativePercent,
                                        double bandRatedWatts);
 [[nodiscard]] std::span<const CurvePoint> swrCurve();
 [[nodiscard]] std::span<const CurvePoint> compCurve();
 [[nodiscard]] std::span<const CurvePoint> vdCurve();
+[[nodiscard]] std::span<const CurvePoint> vdCurveIc7851();
 [[nodiscard]] std::span<const CurvePoint> idCurve();
+[[nodiscard]] std::span<const CurvePoint> idCurveIc7851();
 [[nodiscard]] std::span<const CurvePoint> alcCurve();
+[[nodiscard]] std::span<const CurvePoint> alcCurveIc7851();
 
 inline constexpr double kS9DbmHf  = -73.0;
 inline constexpr double kS9DbmVhf = -93.0;
@@ -46,7 +50,12 @@ enum class MeterId : std::uint8_t {
     Vd,
     Id,
     Overflow,
+    PaTemp,
+    CompositeSquelch,
 };
+
+inline constexpr std::uint8_t kCompositeSquelchSub = 0x05;
+inline constexpr std::uint8_t kPaTempSub = 0xD6;
 
 enum class MeterWhen : std::uint8_t {
     Always,
@@ -64,17 +73,21 @@ struct MeterSpec {
     double high = 0.0;
     MeterWhen when = MeterWhen::Always;
     int intervalMs = 200;
+    std::uint8_t cmd = cmd::kMeter;
 };
 
 [[nodiscard]] std::span<const MeterSpec> meterSpecs();
+[[nodiscard]] std::span<const MeterSpec> allMeterSpecs();
 [[nodiscard]] const MeterSpec* meterSpecFor(MeterId id);
 [[nodiscard]] const MeterSpec* meterSpecForSub(std::uint8_t sub);
+[[nodiscard]] const MeterSpec* meterSpecForCommand(std::uint8_t cmd, std::uint8_t sub);
 
 enum class MeterCalibration : std::uint8_t {
     Uncalibrated,
     Ic705,
     Ic9700,
     Ic7300Mk2,
+    Ic7851,
 };
 
 [[nodiscard]] std::span<const CurvePoint>
@@ -124,7 +137,8 @@ private:
     [[nodiscard]] const State& stateFor(MeterId id) const;
     void resetMinimumHolds() noexcept;
 
-    std::array<State, 8> m_state{};
+    static constexpr std::size_t kMeterCount = 10;
+    std::array<State, kMeterCount> m_state{};
     bool m_transmitting = false;
     std::int64_t m_quietUntilMs = 0;
 };

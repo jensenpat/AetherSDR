@@ -152,6 +152,44 @@ static void testPowerAndOthers()
     // OVF is a flag, not a scaled reading.
     check(near(meterValue(MeterId::Overflow, 1, 0), 1.0), "OVF set");
     check(near(meterValue(MeterId::Overflow, 0, 0), 0.0), "OVF clear");
+
+    // IC-7851 official manual curves (200 W PA, 48 V rail, 15 A Id, 30 dB COMP, 200% ALC).
+    check(hasVoltageCalibration(MeterCalibration::Ic7851)
+              && hasCurrentCalibration(MeterCalibration::Ic7851),
+          "IC-7851 has both Vd and Id calibration");
+    check(near(meterValue(MeterId::Power, 0, kS9DbmHf, MeterCalibration::Ic7851), 0.0)
+              && near(meterValue(MeterId::Power, 143, kS9DbmHf, MeterCalibration::Ic7851), 100.0)
+              && near(meterValue(MeterId::Power, 213, kS9DbmHf, MeterCalibration::Ic7851), 200.0),
+          "IC-7851 Po follows the official 200 W manual curve (0/100/200 W)");
+    check(near(meterValue(MeterId::Swr, 0, 0, MeterCalibration::Ic7851), 1.0)
+              && near(meterValue(MeterId::Swr, 48, 0, MeterCalibration::Ic7851), 1.5)
+              && near(meterValue(MeterId::Swr, 80, 0, MeterCalibration::Ic7851), 2.0)
+              && near(meterValue(MeterId::Swr, 120, 0, MeterCalibration::Ic7851), 3.0),
+          "IC-7851 SWR follows the official manual curve");
+    check(near(meterValue(MeterId::Alc, 0, 0, MeterCalibration::Ic7851), 0.0)
+              && near(meterValue(MeterId::Alc, 120, 0, MeterCalibration::Ic7851), 100.0)
+              && near(meterValue(MeterId::Alc, 255, 0, MeterCalibration::Ic7851), 200.0),
+          "IC-7851 ALC maps raw 0/120/255 to 0/100/200 percent (0.0/1.0/2.0)");
+    check(near(meterValue(MeterId::Comp, 0, 0, MeterCalibration::Ic7851), 0.0)
+              && near(meterValue(MeterId::Comp, 130, 0, MeterCalibration::Ic7851), 15.0)
+              && near(meterValue(MeterId::Comp, 241, 0, MeterCalibration::Ic7851), 30.0),
+          "IC-7851 COMP maps raw 0/130/241 to 0/15/30 dB");
+    check(near(meterValue(MeterId::Vd, 151, 0, MeterCalibration::Ic7851), 44.0)
+              && near(meterValue(MeterId::Vd, 180, 0, MeterCalibration::Ic7851), 48.0)
+              && near(meterValue(MeterId::Vd, 211, 0, MeterCalibration::Ic7851), 52.0),
+          "IC-7851 Vd follows the official 48 V PA rail curve (44/48/52 V)");
+    check(near(meterValue(MeterId::Id, 0, 0, MeterCalibration::Ic7851), 0.0)
+              && near(meterValue(MeterId::Id, 165, 0, MeterCalibration::Ic7851), 10.0)
+              && near(meterValue(MeterId::Id, 241, 0, MeterCalibration::Ic7851), 15.0),
+          "IC-7851 Id follows the official 15 A manual curve");
+
+    // PA temperature (1A D6 raw 0..255) and composite squelch (15 05 open/closed).
+    check(near(meterValue(MeterId::PaTemp, 128, 0), 128.0)
+              && near(meterValue(MeterId::PaTemp, 300, 0), 255.0),
+          "PA temperature clamps raw telemetry to 0..255");
+    check(near(meterValue(MeterId::CompositeSquelch, 1, 0), 1.0)
+              && near(meterValue(MeterId::CompositeSquelch, 0, 0), 0.0),
+          "composite squelch decodes open/closed state");
 }
 
 static void testSpecs()
@@ -161,6 +199,24 @@ static void testSpecs()
     check(s && s->unit == "dBm", "and reports dBm");
     const MeterSpec* swr = meterSpecFor(MeterId::Swr);
     check(swr && swr->when == MeterWhen::TxOnly, "SWR is transmit-only");
+    const MeterSpec* vd = meterSpecFor(MeterId::Vd);
+    check(vd && vd->when == MeterWhen::Always && vd->intervalMs == 2000,
+          "Vd polls every 2 s across RX and TX");
+    const MeterSpec* id = meterSpecFor(MeterId::Id);
+    check(id && id->when == MeterWhen::TxOnly && id->intervalMs == 200,
+          "Id polls at TX safety cadence");
+    const MeterSpec* temp = meterSpecFor(MeterId::PaTemp);
+    check(temp && temp->cmd == cmd::kSetting && temp->sub == kPaTempSub
+              && temp->when == MeterWhen::Always && temp->intervalMs == 2000,
+          "PaTemp targets 1A D6 every 2 s across RX and TX");
+    check(meterSpecForCommand(cmd::kSetting, kPaTempSub) == temp
+              && meterSpecForSub(kPaTempSub) == nullptr,
+          "PaTemp resolves via 1A D6 and never collides with 15 xx meter subcommands");
+    const MeterSpec* compSql = meterSpecFor(MeterId::CompositeSquelch);
+    check(compSql && compSql->cmd == cmd::kMeter && compSql->sub == kCompositeSquelchSub
+              && compSql->when == MeterWhen::RxOnly
+              && meterSpecForSub(kCompositeSquelchSub) == compSql,
+          "CompositeSquelch resolves via 15 05 as an RX-only meter");
     check(meterSpecForSub(0x99) == nullptr, "an unknown subcommand resolves to nothing");
 }
 
@@ -189,6 +245,39 @@ static void testPollerVisibilityAndTxSplit()
     auto tx = p.due(3000);
     check(contains(tx, MeterId::Swr), "and IS polled while transmitting");
     check(!contains(tx, MeterId::SMeter), "while the RX-only S-meter stops");
+
+    // Verify TX safety prioritization (Po, SWR, ALC, Id ahead of Comp/Vd/PaTemp)
+    // and RX-only suppression (SMeter, Overflow, CompositeSquelch).
+    MeterPoller txPrio;
+    for (const MeterSpec& spec : allMeterSpecs()) {
+        txPrio.setVisible(spec.id, true);
+    }
+    const auto rxDue = txPrio.due(1000);
+    check(contains(rxDue, MeterId::SMeter) && contains(rxDue, MeterId::Overflow)
+              && contains(rxDue, MeterId::CompositeSquelch)
+              && contains(rxDue, MeterId::Vd) && contains(rxDue, MeterId::PaTemp)
+              && !contains(rxDue, MeterId::Power) && !contains(rxDue, MeterId::Swr)
+              && !contains(rxDue, MeterId::Alc) && !contains(rxDue, MeterId::Id),
+          "RX polling includes S-meter, OVF, composite squelch, Vd, PaTemp and excludes TX meters");
+    for (const MeterId id : rxDue) {
+        txPrio.markAnswered(id, 1000);
+    }
+    txPrio.setTransmitting(true);
+    const auto txDue = txPrio.due(1200);
+    check(txDue.size() == 5 && txDue[0] == MeterId::Power && txDue[1] == MeterId::Swr
+              && txDue[2] == MeterId::Alc && txDue[3] == MeterId::Id && txDue[4] == MeterId::Comp,
+          "TX polling dispatches Po, SWR, ALC, Id safety meters first while Vd/PaTemp wait out 2 s");
+    check(!contains(txDue, MeterId::SMeter) && !contains(txDue, MeterId::Overflow)
+              && !contains(txDue, MeterId::CompositeSquelch),
+          "TX polling suppresses all RX-only meters");
+    for (const MeterId id : txDue) {
+        txPrio.markAnswered(id, 1200);
+    }
+    const auto txTwoSec = txPrio.due(3000);
+    check(txTwoSec.size() == 7 && txTwoSec[0] == MeterId::Power && txTwoSec[1] == MeterId::Swr
+              && txTwoSec[2] == MeterId::Alc && txTwoSec[3] == MeterId::Id
+              && contains(txTwoSec, MeterId::Vd) && contains(txTwoSec, MeterId::PaTemp),
+          "Vd and PaTemp rejoin TX polling every 2 s behind the TX safety meters");
 }
 
 static void testPollerInFlight()
@@ -634,6 +723,97 @@ static void testCapabilityProfiles()
               && !controlSupported(model9700, p9700, *gpsPosition)
               && !controlSupported(modelMk2, pMk2, *gpsNtpServer),
           "effective registry maps GPS/NTP only onto the attested IC-705 profile");
+
+    // IC-7851 complete profile, IC-7300MK2 & IC-705 additions, and new control metadata.
+    const IcomModel* ic7851 = modelForId(0x8E);
+    check(ic7851 != nullptr && ic7851->verified, "IC-7851 is verified in the model table");
+    if (ic7851) {
+        const IcomModelProfile& p7851 = profileFor(*ic7851);
+        const auto preamps = preampLabelsFor(*ic7851);
+        check(preamps.size() == 3 && preamps[0] == "OFF" && preamps[1] == "P.AMP1"
+                  && preamps[2] == "P.AMP2",
+              "IC-7851 declares OFF / P.AMP1 / P.AMP2 preamp labels");
+        const auto attSteps = attenStepsFor(*ic7851);
+        static constexpr std::array<int, 8> kExpectedDb{0, 3, 6, 9, 12, 15, 18, 21};
+        static constexpr std::array<std::uint8_t, 8> kExpectedBcd{
+            0x00, 0x03, 0x06, 0x09, 0x12, 0x15, 0x18, 0x21};
+        bool attOk = attSteps.size() == 8;
+        for (std::size_t i = 0; i < attSteps.size() && attOk; ++i) {
+            const auto wire = cmdSetAttenuator(0x8E, attSteps[i].db);
+            attOk = attSteps[i].db == kExpectedDb[i] && wire.size() == 7
+                && wire[5] == kExpectedBcd[i];
+        }
+        check(attOk, "IC-7851 declares 8 attenuator steps 0..21 dB encoding to BCD 0x00..0x21");
+        check(p7851.meters.calibration == MeterCalibration::Ic7851
+                  && p7851.meters.hasPaCurrentTelemetry
+                  && near(p7851.meters.currentFullScaleAmps, 15.0)
+                  && near(p7851.meters.voltageFullScaleVolts, 52.0),
+              "IC-7851 profile configures 48 V / 15 A / 200 W meter calibration");
+        check(p7851.supports(IcomFeature::DialLock)
+                  && p7851.supports(IcomFeature::FmRepeaterBasic)
+                  && p7851.supports(IcomFeature::FmRepeaterCtcssRx)
+                  && p7851.supports(IcomFeature::TxFrequencyCheck)
+                  && p7851.supports(IcomFeature::MemoryChannels)
+                  && p7851.supports(IcomFeature::TxBandwidth),
+              "IC-7851 attests DialLock, Basic/TSQL FM repeater, XFC, MemoryChannels, and TBW");
+        check(p7851.hasCompositeSquelch && p7851.memory
+                  && p7851.memory->dialect == MemoryDialect::Ic7851
+                  && p7851.memory->firstChannel == 1 && p7851.memory->lastChannel == 99
+                  && p7851.setMenu.voxDelayItem == 309 && p7851.setMenu.civTransceiveItem == 155,
+              "IC-7851 profile sets composite squelch, Ic7851 memory dialect, and SET 0309/0155");
+        check(powerCurveFor(*ic7851).data() == powerCurveIc7851().data()
+                  && near(interpolateCurve(powerCurveFor(*ic7851), 143), 100.0)
+                  && near(interpolateCurve(powerCurveFor(*ic7851), 213), 200.0),
+              "IC-7851 powerCurveFor resolves its official 200 W manual curve");
+
+        const ControlSpec* tsql = spec("repeater.tsql");
+        const ControlSpec* accessCtcss = spec("repeater.access.ctcss");
+        const ControlSpec* compSql = spec("squelch.composite");
+        const ControlSpec* paTemp = spec("pa.temperature");
+        check(tsql && tsql->cmd == 0x16 && tsql->sub == 0x43
+                  && controlSupported(modelMk2, pMk2, *tsql)
+                  && controlSupported(*ic7851, p7851, *tsql)
+                  && !controlSupported(model705, p705, *tsql)
+                  && !controlSupported(model9700, p9700, *tsql),
+              "16 43 TSQL is supported on Basic-dialect MK2/IC-7851 and not Extended 705/9700");
+        check(accessCtcss && controlSupported(model705, p705, *accessCtcss)
+                  && controlSupported(model9700, p9700, *accessCtcss)
+                  && !controlSupported(modelMk2, pMk2, *accessCtcss)
+                  && !controlSupported(*ic7851, p7851, *accessCtcss),
+              "16 5D extended tone access is gated to Extended-dialect models");
+        check(compSql && compSql->cmd == 0x15 && compSql->sub == 0x05
+                  && controlSupported(model705, p705, *compSql)
+                  && controlSupported(modelMk2, pMk2, *compSql)
+                  && controlSupported(*ic7851, p7851, *compSql),
+              "15 05 composite squelch is enabled on IC-705, IC-7300MK2, and IC-7851");
+        check(paTemp && paTemp->cmd == 0x1A && paTemp->sub == 0xD6
+                  && controlSupported(modelMk2, pMk2, *paTemp)
+                  && !controlSupported(model705, p705, *paTemp)
+                  && !controlSupported(*ic7851, p7851, *paTemp),
+              "1A D6 PA temperature is enabled on IC-7300MK2 only");
+    }
+
+    check(pMk2.supports(IcomFeature::FmRepeaterCtcssRx)
+              && pMk2.meters.hasPaTemperatureTelemetry
+              && pMk2.hasCompositeSquelch && pMk2.useMk2CwSpeedTable,
+          "IC-7300MK2 enables TSQL, PA temperature, composite squelch, and MK2 CW speed table");
+    check(p705.hasCompositeSquelch && p705.needsDelayedRepeaterReadback
+              && p705.delayedRepeaterReadbackMs == 250 && !p705.useMk2CwSpeedTable,
+          "IC-705 enables composite squelch and 250 ms delayed repeater readback");
+
+    // Stepped NR (14 06, 0..15) midpoint encoding/decoding round-trip.
+    bool nrStepsOk = true;
+    for (int step = 0; step <= kNoiseReductionMaxStep; ++step) {
+        const int raw = noiseReductionRawFromStep(step);
+        const int decoded = noiseReductionStepFromRaw(raw);
+        const int pct = noiseReductionPercentFromRaw(raw);
+        const int pctRaw = noiseReductionRawFromPercent(pct);
+        if (decoded != step || pctRaw != raw) {
+            nrStepsOk = false;
+        }
+    }
+    check(nrStepsOk && noiseReductionRawFromStep(0) == 8 && noiseReductionRawFromStep(15) == 248,
+          "14 06 NR 16-step bucket midpoints (8..248) round-trip cleanly across step and percent");
 }
 
 static void testModelDiscovery()
@@ -735,10 +915,41 @@ static void testModeList()
         check(std::count(modes.begin(), modes.end(), m) == 1, "listed exactly once");
     }
 
-    // The same provenance rule powerCurveFor states: a row nobody has read that
-    // model's own guide for gets NOTHING, not the IC-705's list.
+    // IC-7300MK2 and dual-receiver models publish their explicit round-trip
+    // mode lists (with CWL, never the non-round-tripping CWR token).
     const IcomModel* mk2 = modelForId(0xB6);
-    check(mk2 && modeListFor(*mk2).empty(), "including the verified IC-7300MK2");
+    check(mk2 != nullptr, "the IC-7300MK2 is in the table");
+    if (mk2) {
+        const auto mk2Modes = modeListFor(*mk2);
+        static constexpr std::string_view kExpectedMk2[] = {
+            "LSB", "USB", "CW", "CWL", "AM", "FM", "DIGL", "DIGU", "DFM"};
+        check(std::equal(mk2Modes.begin(), mk2Modes.end(),
+                         std::begin(kExpectedMk2), std::end(kExpectedMk2)),
+              "IC-7300MK2 publishes its nine explicit HF+6m round-trip modes");
+        for (const std::string_view m : mk2Modes) {
+            bool data = false;
+            const auto civ = modeFromNeutral(std::string(m), data);
+            check(civ.has_value() && modeToNeutral(*civ, data) == std::string(m),
+                  "every IC-7300MK2 mode round-trips through CivCodec");
+        }
+    }
+    for (const std::uint8_t addr : {std::uint8_t(0x98), std::uint8_t(0xB2), std::uint8_t(0x8E)}) {
+        const IcomModel* dual = modelForId(addr);
+        check(dual != nullptr, "dual-receiver model is in the table");
+        if (!dual) {
+            continue;
+        }
+        const auto dualModes = modeListFor(*dual);
+        check(std::find(dualModes.begin(), dualModes.end(), std::string_view{"CWL"}) != dualModes.end()
+                  && std::find(dualModes.begin(), dualModes.end(), std::string_view{"CWR"}) == dualModes.end(),
+              "dual-receiver mode list publishes CWL instead of non-round-tripping CWR");
+        for (const std::string_view m : dualModes) {
+            bool data = false;
+            const auto civ = modeFromNeutral(std::string(m), data);
+            check(civ.has_value() && modeToNeutral(*civ, data) == std::string(m),
+                  "every dual-receiver mode round-trips through CivCodec");
+        }
+    }
     check(modeListFor(unknownModel()).empty(), "and nor does an unknown radio");
 
     // The IC-9700's list comes from its own guide, so it differs from the

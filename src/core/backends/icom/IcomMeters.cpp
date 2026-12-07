@@ -21,6 +21,10 @@ constexpr std::array<CurvePoint, 3> kPowerIc9700Relative{{
     {0, 0.0}, {143, 50.0}, {213, 100.0},
 }};
 
+constexpr std::array<CurvePoint, 3> kPowerIc7851{{
+    {0, 0.0}, {143, 100.0}, {213, 200.0},
+}};
+
 constexpr std::array<CurvePoint, 5> kSwr{{
     {0, 1.0}, {48, 1.5}, {80, 2.0}, {120, 3.0}, {255, 6.4},
 }};
@@ -31,6 +35,10 @@ constexpr std::array<CurvePoint, 3> kComp{{
 
 constexpr std::array<CurvePoint, 3> kCompIc7300Mk2{{
     {0, 0.0}, {130, 15.0}, {210, 30.0},
+}};
+
+constexpr std::array<CurvePoint, 3> kCompIc7851{{
+    {0, 0.0}, {130, 15.0}, {241, 30.0},
 }};
 
 constexpr std::array<CurvePoint, 3> kVd{{
@@ -56,27 +64,62 @@ constexpr std::array<CurvePoint, 4> kIdIc7300Mk2{{
     {0, 0.0}, {97, 10.0}, {146, 15.0}, {241, 25.0},
 }};
 
+constexpr std::array<CurvePoint, 3> kVdIc7851{{
+    {151, 44.0}, {180, 48.0}, {211, 52.0},
+}};
+constexpr std::array<CurvePoint, 3> kIdIc7851{{
+    {0, 0.0}, {165, 10.0}, {241, 15.0},
+}};
+
 constexpr std::array<CurvePoint, 2> kAlc{{
     {0, 0.0}, {120, 100.0},
 }};
 
-constexpr std::array<MeterSpec, 8> kSpecs{{
+constexpr std::array<CurvePoint, 3> kAlcIc7851{{
+    {0, 0.0}, {120, 100.0}, {255, 200.0},
+}};
+
+constexpr std::array<MeterSpec, 10> kAllSpecs{{
     {MeterId::SMeter,   meter::kSMeter,   "SLC", "LEVEL",   "dBm",  -140.0,  -10.0,
-     MeterWhen::RxOnly, 100},
+     MeterWhen::RxOnly, 100, cmd::kMeter},
     {MeterId::Power,    meter::kPower,    "TX",  "FWDPWR",  "Watts",   0.0,   12.0,
-     MeterWhen::TxOnly, 200},
+     MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Swr,      meter::kSwr,      "TX",  "SWR",     "SWR",     1.0,    6.4,
-     MeterWhen::TxOnly, 200},
+     MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Alc,      meter::kAlc,      "TX",  "ALC",     "Percent", 0.0,  100.0,
-     MeterWhen::TxOnly, 200},
+     MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Comp,     meter::kComp,     "TX",  "COMPPEAK","dB",      0.0,   25.5,
-     MeterWhen::TxOnly, 200},
+     MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Vd,       meter::kVd,       "RAD", "+13.8A",  "Volts",   0.0,   16.0,
-     MeterWhen::Always, 1000},
+     MeterWhen::Always, 2000, cmd::kMeter},
     {MeterId::Id,       meter::kId,       "RAD", "PACURRENT","Amps",   0.0,    4.0,
-     MeterWhen::TxOnly, 500},
+     MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Overflow, meter::kOverflow, "RAD", "OVF",     "Percent", 0.0,    1.0,
-     MeterWhen::RxOnly, 500},
+     MeterWhen::RxOnly, 500, cmd::kMeter},
+    {MeterId::PaTemp,   kPaTempSub,       "RAD", "PATEMP",  "Raw",     0.0,  255.0,
+     MeterWhen::Always, 2000, cmd::kSetting},
+    {MeterId::CompositeSquelch, kCompositeSquelchSub, "SLC", "SQLCOMP", "Bool", 0.0, 1.0,
+     MeterWhen::RxOnly, 200, cmd::kMeter},
+}};
+
+constexpr std::size_t kCoreMeterSpecCount = 8;
+
+constexpr std::array<MeterId, 7> kTxPollOrder{{
+    MeterId::Power,
+    MeterId::Swr,
+    MeterId::Alc,
+    MeterId::Id,
+    MeterId::Comp,
+    MeterId::Vd,
+    MeterId::PaTemp,
+}};
+
+constexpr std::array<MeterId, 5> kRxPollOrder{{
+    MeterId::SMeter,
+    MeterId::CompositeSquelch,
+    MeterId::Overflow,
+    MeterId::Vd,
+    MeterId::PaTemp,
 }};
 
 std::size_t indexOf(MeterId id) noexcept { return static_cast<std::size_t>(id); }
@@ -109,6 +152,7 @@ double interpolateCurve(std::span<const CurvePoint> curve, int raw)
 std::span<const CurvePoint> powerCurveIc705() { return kPowerIc705; }
 std::span<const CurvePoint> powerCurveIc9700() { return kPowerIc9700Relative; }
 std::span<const CurvePoint> powerCurveIc7300Mk2() { return kPowerIc7300Mk2; }
+std::span<const CurvePoint> powerCurveIc7851() { return kPowerIc7851; }
 double derivedPowerWatts(double relativePercent, double bandRatedWatts)
 {
     if (!std::isfinite(relativePercent) || !std::isfinite(bandRatedWatts)
@@ -121,8 +165,11 @@ double derivedPowerWatts(double relativePercent, double bandRatedWatts)
 std::span<const CurvePoint> swrCurve()        { return kSwr; }
 std::span<const CurvePoint> compCurve()       { return kComp; }
 std::span<const CurvePoint> vdCurve()         { return kVd; }
+std::span<const CurvePoint> vdCurveIc7851()   { return kVdIc7851; }
 std::span<const CurvePoint> idCurve()         { return kId; }
+std::span<const CurvePoint> idCurveIc7851()   { return kIdIc7851; }
 std::span<const CurvePoint> alcCurve()        { return kAlc; }
+std::span<const CurvePoint> alcCurveIc7851()  { return kAlcIc7851; }
 
 std::span<const CurvePoint>
 powerCurveForCalibration(MeterCalibration calibration)
@@ -132,6 +179,8 @@ powerCurveForCalibration(MeterCalibration calibration)
         return kPowerIc705;
     case MeterCalibration::Ic7300Mk2:
         return kPowerIc7300Mk2;
+    case MeterCalibration::Ic7851:
+        return kPowerIc7851;
     case MeterCalibration::Uncalibrated:
     case MeterCalibration::Ic9700:
         return {};
@@ -143,14 +192,16 @@ bool hasVoltageCalibration(MeterCalibration calibration) noexcept
 {
     return calibration == MeterCalibration::Ic705
         || calibration == MeterCalibration::Ic9700
-        || calibration == MeterCalibration::Ic7300Mk2;
+        || calibration == MeterCalibration::Ic7300Mk2
+        || calibration == MeterCalibration::Ic7851;
 }
 
 bool hasCurrentCalibration(MeterCalibration calibration) noexcept
 {
     return calibration == MeterCalibration::Ic705
         || calibration == MeterCalibration::Ic9700
-        || calibration == MeterCalibration::Ic7300Mk2;
+        || calibration == MeterCalibration::Ic7300Mk2
+        || calibration == MeterCalibration::Ic7851;
 }
 
 double sMeterDbm(int raw, double s9Dbm)
@@ -163,21 +214,35 @@ double sMeterDbm(int raw, double s9Dbm)
     return interpolateCurve(curve, raw);
 }
 
-std::span<const MeterSpec> meterSpecs() { return kSpecs; }
+std::span<const MeterSpec> meterSpecs()
+{
+    return std::span<const MeterSpec>(kAllSpecs).first(kCoreMeterSpecCount);
+}
+
+std::span<const MeterSpec> allMeterSpecs() { return kAllSpecs; }
 
 const MeterSpec* meterSpecFor(MeterId id)
 {
-    for (const auto& s : kSpecs)
-        if (s.id == id)
+    for (const auto& s : kAllSpecs) {
+        if (s.id == id) {
             return &s;
+        }
+    }
     return nullptr;
 }
 
 const MeterSpec* meterSpecForSub(std::uint8_t sub)
 {
-    for (const auto& s : kSpecs)
-        if (s.sub == sub)
+    return meterSpecForCommand(cmd::kMeter, sub);
+}
+
+const MeterSpec* meterSpecForCommand(std::uint8_t cmd, std::uint8_t sub)
+{
+    for (const auto& s : kAllSpecs) {
+        if (s.cmd == cmd && s.sub == sub) {
             return &s;
+        }
+    }
     return nullptr;
 }
 
@@ -192,10 +257,17 @@ double meterValue(MeterId id, int raw, double s9Dbm, MeterCalibration calibratio
         }
         return std::clamp(raw, 0, 255) * 100.0 / 255.0;
     case MeterId::Swr:      return interpolateCurve(kSwr, raw);
-    case MeterId::Alc:      return interpolateCurve(kAlc, raw);
+    case MeterId::Alc:
+        return calibration == MeterCalibration::Ic7851
+            ? interpolateCurve(kAlcIc7851, raw) : interpolateCurve(kAlc, raw);
     case MeterId::Comp:
-        return calibration == MeterCalibration::Ic7300Mk2
-            ? interpolateCurve(kCompIc7300Mk2, raw) : interpolateCurve(kComp, raw);
+        if (calibration == MeterCalibration::Ic7300Mk2) {
+            return interpolateCurve(kCompIc7300Mk2, raw);
+        }
+        if (calibration == MeterCalibration::Ic7851) {
+            return interpolateCurve(kCompIc7851, raw);
+        }
+        return interpolateCurve(kComp, raw);
     case MeterId::Vd:
         if (!hasVoltageCalibration(calibration)) {
             return 0.0;
@@ -207,6 +279,8 @@ double meterValue(MeterId id, int raw, double s9Dbm, MeterCalibration calibratio
             return interpolateCurve(kVdIc9700, raw);
         case MeterCalibration::Ic7300Mk2:
             return interpolateCurve(kVdIc7300Mk2, raw);
+        case MeterCalibration::Ic7851:
+            return interpolateCurve(kVdIc7851, raw);
         case MeterCalibration::Uncalibrated:
             return 0.0;
         }
@@ -222,11 +296,15 @@ double meterValue(MeterId id, int raw, double s9Dbm, MeterCalibration calibratio
             return interpolateCurve(kIdIc9700, raw);
         case MeterCalibration::Ic7300Mk2:
             return interpolateCurve(kIdIc7300Mk2, raw);
+        case MeterCalibration::Ic7851:
+            return interpolateCurve(kIdIc7851, raw);
         case MeterCalibration::Uncalibrated:
             return 0.0;
         }
         return 0.0;
-    case MeterId::Overflow: return raw != 0 ? 1.0 : 0.0;
+    case MeterId::Overflow:         return raw != 0 ? 1.0 : 0.0;
+    case MeterId::PaTemp:           return static_cast<double>(std::clamp(raw, 0, 255));
+    case MeterId::CompositeSquelch: return raw != 0 ? 1.0 : 0.0;
     }
     return 0.0;
 }
@@ -253,6 +331,14 @@ void MeterPoller::setTransmitting(bool tx) noexcept
     }
     m_transmitting = tx;
     resetMinimumHolds();
+    const MeterWhen activated = tx ? MeterWhen::TxOnly : MeterWhen::RxOnly;
+    for (const auto& spec : kAllSpecs) {
+        if (spec.when == activated) {
+            State& s = stateFor(spec.id);
+            s.inFlight = false;
+            s.nextDueMs = 0;
+        }
+    }
 }
 
 bool MeterPoller::shouldPublish(MeterId id, int raw, std::int64_t nowMs,
@@ -294,29 +380,42 @@ std::vector<MeterId> MeterPoller::due(std::int64_t nowMs)
 {
     std::vector<MeterId> out;
 
-    if (nowMs < m_quietUntilMs)
+    if (nowMs < m_quietUntilMs) {
         return out;
+    }
 
-    for (const auto& spec : kSpecs) {
-        State& s = stateFor(spec.id);
+    const std::span<const MeterId> order = m_transmitting
+        ? std::span<const MeterId>(kTxPollOrder)
+        : std::span<const MeterId>(kRxPollOrder);
+    for (const MeterId id : order) {
+        const MeterSpec* spec = meterSpecFor(id);
+        if (!spec) {
+            continue;
+        }
+        State& s = stateFor(spec->id);
 
-        if (!s.visible)
+        if (!s.visible) {
             continue;
-        if (spec.when == MeterWhen::TxOnly && !m_transmitting)
+        }
+        if (spec->when == MeterWhen::TxOnly && !m_transmitting) {
             continue;
-        if (spec.when == MeterWhen::RxOnly && m_transmitting)
+        }
+        if (spec->when == MeterWhen::RxOnly && m_transmitting) {
             continue;
+        }
 
         if (s.inFlight) {
-            if (nowMs - s.sentAtMs < kInFlightTimeoutMs)
+            if (nowMs - s.sentAtMs < kInFlightTimeoutMs) {
                 continue;
+            }
         }
-        if (nowMs < s.nextDueMs)
+        if (nowMs < s.nextDueMs) {
             continue;
+        }
 
         s.inFlight = true;
         s.sentAtMs = nowMs;
-        out.push_back(spec.id);
+        out.push_back(spec->id);
     }
     return out;
 }
