@@ -190,6 +190,49 @@ static void testLoginAndAuth()
     firstAuthReply[0x15] = 0x02;
     check(parseAuthReply(firstAuthReply).result == AuthReplyResult::NotRenewal,
           "the FIRST auth's reply must not be mistaken for the token grant");
+
+    const RadioId radioId{0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                          0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F};
+    const auto rel = buildAuthRelease(1, 2, 0x0105, id, radioId);
+    check(rel.size() == kLenToken && rel[0x14] == 0x01 && rel[0x15] == 0x04,
+          "release auth packet carries op 0x04");
+    check(rel[0x16] == 0x01 && rel[0x17] == 0x05,
+          "release carries big-endian inner sequence past 255");
+    check(std::equal(id.begin(), id.end(), rel.begin() + 0x1a)
+              && std::equal(radioId.begin(), radioId.end(), rel.begin() + 0x20),
+          "release carries both original auth id and 16-byte radio identity");
+
+    auto relReply = rel;
+    relReply[0x14] = 0x02;
+    const ControlOpReply parsedRel = parseControlOpReply(relReply);
+    check(parsedRel.valid && parsedRel.op == 0x04 && parsedRel.innerSeq == 0x0105
+              && parsedRel.status == 0 && parsedRel.authId == id,
+          "control op reply decodes op, BE16 innerSeq, BE32 status, and authId");
+
+    // BE32 status at 0x30 is decoded BEFORE requiring the full 96-byte login reply length.
+    std::vector<std::uint8_t> shortBadCreds(kLenToken, 0);
+    shortBadCreds[0] = static_cast<std::uint8_t>(kLenToken);
+    shortBadCreds[0x14] = 0x02;
+    shortBadCreds[0x15] = 0x00;
+    shortBadCreds[0x30] = 0xff; shortBadCreds[0x31] = 0xff;
+    shortBadCreds[0x32] = 0xff; shortBadCreds[0x33] = 0xfe;
+    check(parseLoginReply(shortBadCreds, id) == LoginResult::BadCredentials,
+          "short login error still decodes 0xFFFFFFFE bad credentials before length check");
+
+    auto shortBusy = shortBadCreds;
+    shortBusy[0x33] = 0xfd;
+    check(parseLoginReply(shortBusy, id) == LoginResult::Busy,
+          "short login error decodes 0xFFFFFFFD busy before length check");
+
+    // Control log redaction scrubs authId (0x1a..0x1f) and login credentials (0x40..0x5f).
+    const auto redactedAuth = redactControlPacketForLog(auth);
+    check(std::all_of(redactedAuth.begin() + 0x1a, redactedAuth.begin() + 0x20,
+                      [](std::uint8_t b) { return b == 0; }),
+          "control log redaction zeroes auth bytes 0x1a..0x1f");
+    const auto redactedLogin = redactControlPacketForLog(login);
+    check(std::all_of(redactedLogin.begin() + 0x40, redactedLogin.begin() + 0x60,
+                      [](std::uint8_t b) { return b == 0; }),
+          "control log redaction zeroes login credentials 0x40..0x5f");
 }
 
 static void testStatusOrdering()
@@ -207,6 +250,11 @@ static void testStatusOrdering()
     disc[0] = 0x50;
     disc[0x40] = 0x01;
     check(parseStatus(disc) == StatusKind::Disconnected, "a clean disconnect is recognised");
+
+    std::vector<std::uint8_t> busy(kLenStatus, 0);
+    busy[0] = 0x50;
+    busy[0x30] = 0xff; busy[0x31] = 0xff; busy[0x32] = 0xff; busy[0x33] = 0xfd;
+    check(parseStatus(busy) == StatusKind::Busy, "0xFFFFFFFD status decodes as Busy");
 }
 
 static void testStreamRequestAndGrant()
@@ -480,6 +528,13 @@ static void testRetransmit()
     auto back = parseRetransmitRequest(many);
     check(back.size() == 2 && back[0].first == 10 && back[0].last == 12 && back[1].first == 20,
           "range form round-trips");
+
+    const std::array<SeqRange, 3> three{SeqRange{1, 3}, SeqRange{10, 11}, SeqRange{0xFFFF, 0x0001}};
+    auto threePkt = buildRetransmitRanges(1, 2, three);
+    check(threePkt.size() == kHeaderSize + 12, "three ranges expand beyond 24 bytes cleanly");
+    auto back3 = parseRetransmitRequest(threePkt);
+    check(back3.size() == 3 && back3[2].first == 0xFFFF && back3[2].last == 0x0001,
+          "multi-range wrap round-trips");
 }
 
 int main()
