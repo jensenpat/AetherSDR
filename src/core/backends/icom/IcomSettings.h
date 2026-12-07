@@ -18,6 +18,8 @@ public:
     static bool standbyOnDisconnect();
     static void setStandbyOnDisconnect(bool enabled);
 
+    static QString normalizeHost(const QString& host);
+
     static QString lastHost();
     static void setLastHost(const QString& host);
 
