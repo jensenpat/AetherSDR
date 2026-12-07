@@ -50,12 +50,10 @@ enum class MeterId : std::uint8_t {
     Vd,
     Id,
     Overflow,
-    PaTemp,
     CompositeSquelch,
 };
 
 inline constexpr std::uint8_t kCompositeSquelchSub = 0x05;
-inline constexpr std::uint8_t kPaTempSub = 0xD6;
 
 enum class MeterWhen : std::uint8_t {
     Always,
@@ -137,7 +135,7 @@ private:
     [[nodiscard]] const State& stateFor(MeterId id) const;
     void resetMinimumHolds() noexcept;
 
-    static constexpr std::size_t kMeterCount = 10;
+    static constexpr std::size_t kMeterCount = 9;
     std::array<State, kMeterCount> m_state{};
     bool m_transmitting = false;
     std::int64_t m_quietUntilMs = 0;

@@ -726,7 +726,6 @@ const IcomModelProfile& profileFor(const IcomModel& model) noexcept
             .calibration = MeterCalibration::Ic7300Mk2,
             .currentFullScaleAmps = 25.0,
             .holdIsolatedTxMinimums = true,
-            .hasPaTemperatureTelemetry = true,
         },
         .squelchScale = SquelchScaleProfile{-195.1 + 0.584 * 0.5,
                                            0.584 * 2.55, kMk2SquelchModes},

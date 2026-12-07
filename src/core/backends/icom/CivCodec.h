@@ -210,7 +210,6 @@ inline constexpr std::uint8_t kAgcTimeConstant = 0x04;
 inline constexpr std::uint8_t kMenu            = 0x05;
 inline constexpr std::uint8_t kNtpAccess       = 0x07;
 inline constexpr std::uint8_t kNtpResult       = 0x08;
-inline constexpr std::uint8_t kPaTemp          = 0xD6;
 }
 
 [[nodiscard]] std::vector<std::uint8_t> cmdReadSetting(std::uint8_t to, int item);
@@ -459,9 +458,6 @@ repeaterToneConfirmationForWrite(std::uint8_t to, const CivFrame& write);
 
 [[nodiscard]] std::vector<std::uint8_t> cmdReadCompositeSquelch(std::uint8_t to);
 [[nodiscard]] std::optional<bool> decodeSquelchOpen(std::span<const std::uint8_t> payload);
-
-[[nodiscard]] std::vector<std::uint8_t> cmdReadPaTemperature(std::uint8_t to);
-[[nodiscard]] std::optional<int> decodePaTemperatureRaw(std::span<const std::uint8_t> payload);
 
 enum class IfFilterShape : std::uint8_t {
     Sharp = 0x00,

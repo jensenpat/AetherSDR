@@ -557,12 +557,6 @@ constexpr std::array kSpecs = {
                 "", "", false,
                 "Composite squelch (noise + CTCSS TSQL/DTCS/DSQL/CSQL). Polled "
                 "during RX when tone or digital squelch is active."},
-    ControlSpec{"pa.temperature", 0x1A, 0xD6, true, "PA temperature telemetry",
-                Plane::Meter, Encoding::Level255, Wiring::DecodeOnly,
-                0, 255, "raw", 0, 255,
-                "", "", false,
-                "IC-7300MK2 PA temperature telemetry (2-byte BE BCD 0..255, not "
-                "degrees C). Polled every 2 s including during TX."},
     ControlSpec{"id", 0x19, 0x00, true, "Transceiver ID",
                 Plane::Radio, Encoding::None, Wiring::Both,
                 0, 255, "civ-addr", 0, 255,
@@ -651,9 +645,6 @@ bool controlSupported(const IcomModel& model, const IcomModelProfile& profile,
 {
     if (spec.id == "squelch.composite") {
         return profile.hasCompositeSquelch;
-    }
-    if (spec.id == "pa.temperature") {
-        return profile.meters.hasPaTemperatureTelemetry;
     }
     if (spec.id == "repeater.tsql") {
         return profile.supports(IcomFeature::FmRepeaterCtcssRx)

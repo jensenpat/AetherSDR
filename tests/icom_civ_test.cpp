@@ -1209,14 +1209,6 @@ static void testExtendedControlHelpers()
               && !decodeSquelchOpen(std::array<std::uint8_t, 2>{0x00, 0x01}),
           "composite squelch status decodes strictly as 1-byte boolean");
 
-    // 1A D6 MK2 PA temperature.
-    check(bytesAre(cmdReadPaTemperature(0xB6), {0xFE, 0xFE, 0xB6, 0xE0, 0x1A, 0xD6, 0xFD}),
-          "MK2 PA temperature read is 1A D6");
-    check(decodePaTemperatureRaw(std::array<std::uint8_t, 2>{0x01, 0x28}) == 128
-              && !decodePaTemperatureRaw(std::array<std::uint8_t, 2>{0x02, 0x56})
-              && !decodePaTemperatureRaw(std::array<std::uint8_t, 1>{0x01}),
-          "MK2 PA temperature decodes 2-byte BCD 0..255 and rejects invalid values");
-
     // 16 56 IF filter shape.
     check(bytesAre(cmdReadIfFilterShape(0xB6), {0xFE, 0xFE, 0xB6, 0xE0, 0x16, 0x56, 0xFD}),
           "IF filter shape read is 16 56");

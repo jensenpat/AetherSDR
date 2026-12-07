@@ -3028,7 +3028,7 @@ void testStage2bSchedulerPttAndTransceive()
 
 void testStage2bControlsRepeatersAndMeters()
 {
-    // G1-6, G1-7, G1-8, G1-11, G2-6, G4-3 on IC-7300MK2.
+    // G1-6, G1-7, G1-8, G2-6, G4-3 on IC-7300MK2.
     {
         IcomCivBackend backend;
         Access::prepare(backend, "IC-7300MK2");
@@ -3038,8 +3038,8 @@ void testStage2bControlsRepeatersAndMeters()
         check(caps.fmToneModes.contains(QStringLiteral("ctcss_txrx"))
                   && caps.fmToneModes.contains(QStringLiteral("ctcss_rx")),
               "IC-7300MK2 exposes Basic FM TSQL tone modes");
-        check(caps.hasPaTemperatureTelemetry,
-              "IC-7300MK2 exposes PA temperature telemetry");
+        check(!caps.hasPaTemperatureTelemetry,
+              "IC-7300MK2 does not expose PA temperature telemetry");
 
         // G4-3: Basic FM TSQL mutual exclusion (16 42 vs 16 43) and 1B 01 RX tone.
         Access::forget(backend);
@@ -3101,12 +3101,6 @@ void testStage2bControlsRepeatersAndMeters()
         Access::deliver(backend, frame(cmd::kSetting, settingSub::kMenu, {0x02, 0x67, 0x14})); // step 14 -> 70
         check(!txSpy.isEmpty() && qvariant_cast<TransmitDelta>(txSpy.last().at(0)).voxDelay == 70,
               "VOX delay readback 1A 05 02 67 publishes TransmitDelta::voxDelay");
-
-        // G1-11: PA Temp (1A D6) meter publishes RAD:PATEMP.
-        QSignalSpy meterSpy(&backend, &IRadioBackend::meterUpdate);
-        Access::deliver(backend, frame(cmd::kSetting, settingSub::kPaTemp, {0x01, 0x20}));
-        check(!meterSpy.isEmpty() && meterSpy.last().at(0).toString() == QLatin1String("RAD:PATEMP"),
-              "1A D6 PA temperature reply publishes RAD:PATEMP meterUpdate");
 
         // G1-10 & Bug D: Principle II — mode, filter preset, preamp, ATT, and AF gain
         // do NOT emit optimistically; ANF clicks are never silently swallowed.

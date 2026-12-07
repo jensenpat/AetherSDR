@@ -516,7 +516,6 @@ private:
     bool m_overflow = false;
     double m_vdVolts = 0.0;
     double m_idAmps = 0.0;
-    double m_paTempRaw = -1.0;
     int m_txPowerPercent = 0;
     std::int64_t m_lastPttPollMs = 0;
     static constexpr int kPttPollMs = 250;

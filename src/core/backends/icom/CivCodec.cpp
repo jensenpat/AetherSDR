@@ -1046,23 +1046,6 @@ std::optional<bool> decodeSquelchOpen(std::span<const std::uint8_t> payload)
     return decodeBoolFunction(payload);
 }
 
-std::vector<std::uint8_t> cmdReadPaTemperature(std::uint8_t to)
-{
-    return buildFrameSub(to, cmd::kSetting, settingSub::kPaTemp);
-}
-
-std::optional<int> decodePaTemperatureRaw(std::span<const std::uint8_t> payload)
-{
-    if (payload.size() != 2) {
-        return std::nullopt;
-    }
-    const std::optional<int> value = decodeLevel(payload);
-    if (!value || *value < 0 || *value > 255) {
-        return std::nullopt;
-    }
-    return value;
-}
-
 std::vector<std::uint8_t> cmdReadIfFilterShape(std::uint8_t to)
 {
     return cmdReadFunction(to, func::kIfFilterShape);

@@ -1183,7 +1183,6 @@ void IcomCivBackend::disconnectRadio()
     m_lastDualTransceivePollMs = 0;
     m_pendingMode.reset();
     m_dualControlPollPhase = 0;
-    m_paTempRaw = -1.0;
     m_squelchOpen = false;
     m_transmitFrequencyCheck = false;
     m_xfcReleaseRequired = false;
@@ -1716,7 +1715,6 @@ void IcomCivBackend::onSessionConnected(const QString& deviceName)
     m_repeaterTsqlOn.reset();
     m_basicTsqlRequestedMode.clear();
     m_squelchOpen = false;
-    m_paTempRaw = -1.0;
     m_dualControlPollPhase = 0;
     m_scope = ScopeDecoder{};
     m_scopeCal = ScopeCalibration{};
@@ -2667,9 +2665,6 @@ bool IcomCivBackend::isTxPermittedRead(const CivFrame& parsed) noexcept
             || parsed.sub == meter::kComp
             || parsed.sub == meter::kVd
             || parsed.sub == meter::kId;
-    }
-    if (parsed.cmd == cmd::kSetting) {
-        return parsed.sub == settingSub::kPaTemp;
     }
     return false;
 }
@@ -3890,30 +3885,6 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
             m_ifWidthSlot = m_filter;
             publishCapabilities();
             publishPassband();
-            return;
-        }
-        if (frame.sub == settingSub::kPaTemp) {
-            if (!profile.meters.hasPaTemperatureTelemetry) {
-                return;
-            }
-            const auto raw = decodePaTemperatureRaw(frame.data);
-            if (!raw) {
-                return;
-            }
-            const qint64 answeredAtMs = nowMs();
-            m_meters.markAnswered(MeterId::PaTemp, answeredAtMs);
-            if (const MeterSpec* spec = meterSpecFor(MeterId::PaTemp)) {
-                const double value = meterValue(MeterId::PaTemp, *raw,
-                                                s9ReferenceFor(m_frequencyHz),
-                                                profile.meters.calibration);
-                m_paTempRaw = value;
-                emit meterUpdate(QStringLiteral("%1:%2")
-                                     .arg(QString::fromUtf8(spec->source.data(),
-                                                            static_cast<int>(spec->source.size())),
-                                          QString::fromUtf8(spec->name.data(),
-                                                            static_cast<int>(spec->name.size()))),
-                                 value);
-            }
             return;
         }
         if (frame.sub == settingSub::kNtpResult) {
@@ -7201,9 +7172,7 @@ QVariantList IcomCivBackend::meterMap() const
         if ((m.id == MeterId::Vd
              && !hasVoltageCalibration(profile.meters.calibration))
             || (m.id == MeterId::Id
-                && !hasCurrentCalibration(profile.meters.calibration))
-            || (m.id == MeterId::PaTemp
-                && !profile.meters.hasPaTemperatureTelemetry)) {
+                && !hasCurrentCalibration(profile.meters.calibration))) {
             continue;
         }
         QVariantMap r;
@@ -8170,10 +8139,8 @@ void IcomCivBackend::publishMeterDefs()
     const MeterCalibration calibration = profile.meters.calibration;
     const bool hasVoltage = hasVoltageCalibration(calibration);
     const bool hasCurrent = hasCurrentCalibration(calibration);
-    const bool hasPaTemp = profile.meters.hasPaTemperatureTelemetry;
     m_meters.setVisible(MeterId::Vd, hasVoltage);
     m_meters.setVisible(MeterId::Id, hasCurrent);
-    m_meters.setVisible(MeterId::PaTemp, hasPaTemp);
 
     for (const MeterSpec& s : allMeterSpecs()) {
         if (s.id == MeterId::CompositeSquelch) {
@@ -8181,8 +8148,7 @@ void IcomCivBackend::publishMeterDefs()
         }
         const int index = static_cast<int>(s.id);
         if ((s.id == MeterId::Vd && !hasVoltage)
-            || (s.id == MeterId::Id && !hasCurrent)
-            || (s.id == MeterId::PaTemp && !hasPaTemp)) {
+            || (s.id == MeterId::Id && !hasCurrent)) {
             emit meterRemoved(index);
             continue;
         }
@@ -8254,9 +8220,7 @@ void IcomCivBackend::onMeterTick()
         if (!spec)
             continue;
         std::vector<std::uint8_t> frame;
-        if (id == MeterId::PaTemp) {
-            frame = cmdReadPaTemperature(m_session->civAddress());
-        } else if (id == MeterId::CompositeSquelch) {
+        if (id == MeterId::CompositeSquelch) {
             frame = shouldUseCompositeSquelch()
                 ? cmdReadCompositeSquelch(m_session->civAddress())
                 : cmdReadMeter(m_session->civAddress(), meter::kSquelchStatus);

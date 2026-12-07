@@ -183,10 +183,7 @@ static void testPowerAndOthers()
               && near(meterValue(MeterId::Id, 241, 0, MeterCalibration::Ic7851), 15.0),
           "IC-7851 Id follows the official 15 A manual curve");
 
-    // PA temperature (1A D6 raw 0..255) and composite squelch (15 05 open/closed).
-    check(near(meterValue(MeterId::PaTemp, 128, 0), 128.0)
-              && near(meterValue(MeterId::PaTemp, 300, 0), 255.0),
-          "PA temperature clamps raw telemetry to 0..255");
+    // Composite squelch (15 05 open/closed).
     check(near(meterValue(MeterId::CompositeSquelch, 1, 0), 1.0)
               && near(meterValue(MeterId::CompositeSquelch, 0, 0), 0.0),
           "composite squelch decodes open/closed state");
@@ -205,13 +202,6 @@ static void testSpecs()
     const MeterSpec* id = meterSpecFor(MeterId::Id);
     check(id && id->when == MeterWhen::TxOnly && id->intervalMs == 200,
           "Id polls at TX safety cadence");
-    const MeterSpec* temp = meterSpecFor(MeterId::PaTemp);
-    check(temp && temp->cmd == cmd::kSetting && temp->sub == kPaTempSub
-              && temp->when == MeterWhen::Always && temp->intervalMs == 2000,
-          "PaTemp targets 1A D6 every 2 s across RX and TX");
-    check(meterSpecForCommand(cmd::kSetting, kPaTempSub) == temp
-              && meterSpecForSub(kPaTempSub) == nullptr,
-          "PaTemp resolves via 1A D6 and never collides with 15 xx meter subcommands");
     const MeterSpec* compSql = meterSpecFor(MeterId::CompositeSquelch);
     check(compSql && compSql->cmd == cmd::kMeter && compSql->sub == kCompositeSquelchSub
               && compSql->when == MeterWhen::RxOnly
@@ -246,7 +236,7 @@ static void testPollerVisibilityAndTxSplit()
     check(contains(tx, MeterId::Swr), "and IS polled while transmitting");
     check(!contains(tx, MeterId::SMeter), "while the RX-only S-meter stops");
 
-    // Verify TX safety prioritization (Po, SWR, ALC, Id ahead of Comp/Vd/PaTemp)
+    // Verify TX safety prioritization (Po, SWR, ALC, Id ahead of Comp/Vd)
     // and RX-only suppression (SMeter, Overflow, CompositeSquelch).
     MeterPoller txPrio;
     for (const MeterSpec& spec : allMeterSpecs()) {
@@ -255,10 +245,10 @@ static void testPollerVisibilityAndTxSplit()
     const auto rxDue = txPrio.due(1000);
     check(contains(rxDue, MeterId::SMeter) && contains(rxDue, MeterId::Overflow)
               && contains(rxDue, MeterId::CompositeSquelch)
-              && contains(rxDue, MeterId::Vd) && contains(rxDue, MeterId::PaTemp)
+              && contains(rxDue, MeterId::Vd)
               && !contains(rxDue, MeterId::Power) && !contains(rxDue, MeterId::Swr)
               && !contains(rxDue, MeterId::Alc) && !contains(rxDue, MeterId::Id),
-          "RX polling includes S-meter, OVF, composite squelch, Vd, PaTemp and excludes TX meters");
+          "RX polling includes S-meter, OVF, composite squelch, Vd and excludes TX meters");
     for (const MeterId id : rxDue) {
         txPrio.markAnswered(id, 1000);
     }
@@ -266,7 +256,7 @@ static void testPollerVisibilityAndTxSplit()
     const auto txDue = txPrio.due(1200);
     check(txDue.size() == 5 && txDue[0] == MeterId::Power && txDue[1] == MeterId::Swr
               && txDue[2] == MeterId::Alc && txDue[3] == MeterId::Id && txDue[4] == MeterId::Comp,
-          "TX polling dispatches Po, SWR, ALC, Id safety meters first while Vd/PaTemp wait out 2 s");
+          "TX polling dispatches Po, SWR, ALC, Id safety meters first while Vd waits out 2 s");
     check(!contains(txDue, MeterId::SMeter) && !contains(txDue, MeterId::Overflow)
               && !contains(txDue, MeterId::CompositeSquelch),
           "TX polling suppresses all RX-only meters");
@@ -274,10 +264,10 @@ static void testPollerVisibilityAndTxSplit()
         txPrio.markAnswered(id, 1200);
     }
     const auto txTwoSec = txPrio.due(3000);
-    check(txTwoSec.size() == 7 && txTwoSec[0] == MeterId::Power && txTwoSec[1] == MeterId::Swr
+    check(txTwoSec.size() == 6 && txTwoSec[0] == MeterId::Power && txTwoSec[1] == MeterId::Swr
               && txTwoSec[2] == MeterId::Alc && txTwoSec[3] == MeterId::Id
-              && contains(txTwoSec, MeterId::Vd) && contains(txTwoSec, MeterId::PaTemp),
-          "Vd and PaTemp rejoin TX polling every 2 s behind the TX safety meters");
+              && contains(txTwoSec, MeterId::Vd),
+          "Vd rejoins TX polling every 2 s behind the TX safety meters");
 }
 
 static void testPollerInFlight()
@@ -769,7 +759,6 @@ static void testCapabilityProfiles()
         const ControlSpec* tsql = spec("repeater.tsql");
         const ControlSpec* accessCtcss = spec("repeater.access.ctcss");
         const ControlSpec* compSql = spec("squelch.composite");
-        const ControlSpec* paTemp = spec("pa.temperature");
         check(tsql && tsql->cmd == 0x16 && tsql->sub == 0x43
                   && controlSupported(modelMk2, pMk2, *tsql)
                   && controlSupported(*ic7851, p7851, *tsql)
@@ -786,17 +775,12 @@ static void testCapabilityProfiles()
                   && controlSupported(modelMk2, pMk2, *compSql)
                   && controlSupported(*ic7851, p7851, *compSql),
               "15 05 composite squelch is enabled on IC-705, IC-7300MK2, and IC-7851");
-        check(paTemp && paTemp->cmd == 0x1A && paTemp->sub == 0xD6
-                  && controlSupported(modelMk2, pMk2, *paTemp)
-                  && !controlSupported(model705, p705, *paTemp)
-                  && !controlSupported(*ic7851, p7851, *paTemp),
-              "1A D6 PA temperature is enabled on IC-7300MK2 only");
     }
 
     check(pMk2.supports(IcomFeature::FmRepeaterCtcssRx)
-              && pMk2.meters.hasPaTemperatureTelemetry
+              && !pMk2.meters.hasPaTemperatureTelemetry
               && pMk2.hasCompositeSquelch && pMk2.useMk2CwSpeedTable,
-          "IC-7300MK2 enables TSQL, PA temperature, composite squelch, and MK2 CW speed table");
+          "IC-7300MK2 enables TSQL, composite squelch, and MK2 CW speed table without PA temperature telemetry");
     check(p705.hasCompositeSquelch && p705.needsDelayedRepeaterReadback
               && p705.delayedRepeaterReadbackMs == 250 && !p705.useMk2CwSpeedTable,
           "IC-705 enables composite squelch and 250 ms delayed repeater readback");

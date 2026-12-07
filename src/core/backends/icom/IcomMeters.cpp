@@ -79,7 +79,7 @@ constexpr std::array<CurvePoint, 3> kAlcIc7851{{
     {0, 0.0}, {120, 100.0}, {255, 200.0},
 }};
 
-constexpr std::array<MeterSpec, 10> kAllSpecs{{
+constexpr std::array<MeterSpec, 9> kAllSpecs{{
     {MeterId::SMeter,   meter::kSMeter,   "SLC", "LEVEL",   "dBm",  -140.0,  -10.0,
      MeterWhen::RxOnly, 100, cmd::kMeter},
     {MeterId::Power,    meter::kPower,    "TX",  "FWDPWR",  "Watts",   0.0,   12.0,
@@ -96,30 +96,26 @@ constexpr std::array<MeterSpec, 10> kAllSpecs{{
      MeterWhen::TxOnly, 200, cmd::kMeter},
     {MeterId::Overflow, meter::kOverflow, "RAD", "OVF",     "Percent", 0.0,    1.0,
      MeterWhen::RxOnly, 500, cmd::kMeter},
-    {MeterId::PaTemp,   kPaTempSub,       "RAD", "PATEMP",  "Raw",     0.0,  255.0,
-     MeterWhen::Always, 2000, cmd::kSetting},
     {MeterId::CompositeSquelch, kCompositeSquelchSub, "SLC", "SQLCOMP", "Bool", 0.0, 1.0,
      MeterWhen::RxOnly, 200, cmd::kMeter},
 }};
 
 constexpr std::size_t kCoreMeterSpecCount = 8;
 
-constexpr std::array<MeterId, 7> kTxPollOrder{{
+constexpr std::array<MeterId, 6> kTxPollOrder{{
     MeterId::Power,
     MeterId::Swr,
     MeterId::Alc,
     MeterId::Id,
     MeterId::Comp,
     MeterId::Vd,
-    MeterId::PaTemp,
 }};
 
-constexpr std::array<MeterId, 5> kRxPollOrder{{
+constexpr std::array<MeterId, 4> kRxPollOrder{{
     MeterId::SMeter,
     MeterId::CompositeSquelch,
     MeterId::Overflow,
     MeterId::Vd,
-    MeterId::PaTemp,
 }};
 
 std::size_t indexOf(MeterId id) noexcept { return static_cast<std::size_t>(id); }
@@ -303,7 +299,6 @@ double meterValue(MeterId id, int raw, double s9Dbm, MeterCalibration calibratio
         }
         return 0.0;
     case MeterId::Overflow:         return raw != 0 ? 1.0 : 0.0;
-    case MeterId::PaTemp:           return static_cast<double>(std::clamp(raw, 0, 255));
     case MeterId::CompositeSquelch: return raw != 0 ? 1.0 : 0.0;
     }
     return 0.0;

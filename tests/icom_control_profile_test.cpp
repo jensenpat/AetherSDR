@@ -444,8 +444,8 @@ int main(int argc, char** argv)
                   "unsupported Icom AGC Off never writes Fast to the radio");
             check(caps.hasModeIndependentSquelch,
                   "IC-7300MK2 allows its native squelch in data and CW modes");
-            check(caps.hasPaTemperatureTelemetry,
-                  "IC-7300MK2 declares PA temperature telemetry");
+            check(!caps.hasPaTemperatureTelemetry,
+                  "IC-7300MK2 does not declare PA temperature telemetry");
             check(caps.fmToneModes == QStringList({QStringLiteral("off"),
                                                    QStringLiteral("ctcss_tx"),
                                                    QStringLiteral("ctcss_rx"),
