@@ -217,9 +217,11 @@ struct IcomCivBackendTestAccess {
 
     static bool queuedFrame(const IcomCivBackend& backend, const std::vector<std::uint8_t>& frame)
     {
+        const auto match = [&](const auto& request) { return request.request.frame == frame; };
         return std::any_of(backend.m_civScheduler.m_queue.begin(),
-                           backend.m_civScheduler.m_queue.end(),
-                           [&](const auto& request) { return request.request.frame == frame; });
+                           backend.m_civScheduler.m_queue.end(), match)
+            || std::any_of(backend.m_civScheduler.m_inFlight.begin(),
+                           backend.m_civScheduler.m_inFlight.end(), match);
     }
 
     // Longest holdoff for a matching read. A range transition can already have queued an immediate read.
@@ -420,8 +422,15 @@ int main(int argc, char** argv)
                       && caps.txPowerMaxWattsAt(14'200'000.0) == 100.0,
                   "IC-7300MK2 retains its unbanded 100 W capability path");
             check(!caps.hasAgcThreshold && !caps.hasAmCarrierLevel && caps.voxControl
-                      && !caps.voxControl->hasDelay,
-                  "IC-7300MK2 declares unimplemented controls unavailable");
+                      && caps.voxControl->hasDelay,
+                  "IC-7300MK2 declares unimplemented controls unavailable and VOX delay available");
+            if (const IcomModel* ic9700 = modelForName("IC-9700")) {
+                IcomCivBackend b9700;
+                IcomCivBackendTestAccess::selectModel(b9700, *ic9700);
+                const RadioCapabilities c9700 = b9700.capabilities();
+                check(c9700.voxControl && !c9700.voxControl->hasDelay,
+                      "IC-9700 keeps VOX delay disabled when voxDelayItem is unset");
+            }
             check(caps.txMonitorControl && caps.speechProcessorControl
                       && caps.speechProcessorControl->levelMaximum == 10
                       && caps.speechProcessorControl->label == QStringLiteral("COMP"),

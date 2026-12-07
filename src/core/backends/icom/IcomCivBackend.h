@@ -11,6 +11,7 @@
 #include <QElapsedTimer>
 
 #include <array>
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <map>
@@ -32,6 +33,7 @@
 #include "core/backends/icom/IcomScope.h"
 #include "core/backends/icom/IcomSession.h"
 
+class QThread;
 class QTimer;
 
 namespace AetherSDR {
@@ -156,6 +158,17 @@ private:
     friend struct IcomCivBackendTestAccess;
 
     void sendDisconnectSafetyWrites(bool abortCw);
+    void startSession(const IcomSession::Params& params, std::uint64_t sessionGeneration);
+    void stopAndDestroySession();
+    void cancelPendingHostLookup();
+    void refreshAntennaReplayPermits(qint64 now);
+    [[nodiscard]] bool shouldMuteTxSpeaker(qint64 now) const noexcept;
+    [[nodiscard]] bool shouldUseCompositeSquelch() const noexcept;
+    [[nodiscard]] int pttPollIntervalMs(qint64 now) const noexcept;
+    void publishBasicFmToneMode();
+    void clearConfirmedEnableGuard(const std::string& key);
+    [[nodiscard]] static bool isTxPermittedRead(const CivFrame& parsed) noexcept;
+    [[nodiscard]] static bool confirmsCivOpen(const CivFrame& frame) noexcept;
     void sendStandbyCiv(const std::vector<std::uint8_t>& frame);
     void handleStandbyCivFrame(const CivFrame& frame);
     void finishStandbyDisconnect(const QString& message);
@@ -270,7 +283,9 @@ private:
     void requestMainVfoEdit(std::optional<CivMode> mode, bool data, int filter);
     bool refuseDeferredSubControl(int receiver);
     void initializeDualReceivers();
+    void sendDualConnectReadBurst();
     void pollDualReceivers();
+    void publishDualReceiverControls(int receiver);
     void warnScopeRejection(const ScopeDecoder& decoder);
     bool handleDualReceiverFrame(const CivFrame& frame);
     void publishDualReceiver(int receiver);
@@ -335,6 +350,27 @@ private:
         bool windowFlushScheduled = false;
         std::uint64_t windowEpoch = 0;
         qint64 windowHoldUntilMs = 0;
+        qint64 blankSweepUntilMs = 0;
+        std::optional<int> afGainPercent;
+        int rfGainPercent = 0;
+        int squelchPercent = 0;
+        bool squelchOn = false;
+        bool squelchOnAtZero = false;
+        int preampStep = 0;
+        int attenStep = 0;
+        QString agcMode = QStringLiteral("med");
+        int nrEnableConfirmed = -1;
+        int nrLevelPercent = 0;
+        int nbEnableConfirmed = -1;
+        int nbLevelPercent = 0;
+        int anfEnableConfirmed = -1;
+        int mnEnableConfirmed = -1;
+        int notchPosPercent = 50;
+        std::optional<bool> repeaterToneOn;
+        std::optional<bool> repeaterTsqlOn;
+        QString basicTsqlRequestedMode;
+        std::optional<double> repeaterToneHz;
+        std::optional<double> repeaterRxToneHz;
         std::unique_ptr<Resampler> audio;
     };
     std::array<ReceiverState, 2> m_receivers;
@@ -371,8 +407,16 @@ private:
     bool m_lanOutputUnknownWarned = false;
     std::optional<qint64> m_lastScopeRejectionWarningAt;
 
+    std::unique_ptr<QThread> m_sessionThread;
     std::unique_ptr<IcomSession> m_session;
+    int m_pendingHostLookupId = -1;
     std::uint64_t m_sessionGeneration = 0;
+    struct AntennaReplayPermit {
+        std::uint64_t sequence = 0;
+        std::optional<int> requiredTxReceiver;
+        std::shared_ptr<std::atomic<bool>> allowed;
+    };
+    std::vector<AntennaReplayPermit> m_antennaReplayPermits;
     const IcomModel* m_model = nullptr;
     std::string m_ic7110Market;
 
@@ -448,14 +492,33 @@ private:
     // an explicit ATU command or reconnect.
     bool m_tunerReadRejected = false;
     std::optional<bool> m_pendingPttIntent;
+    qint64 m_pendingPttAnchorMs = 0;
     qint64 m_pendingPttUntilMs = 0;
     bool m_pttIncidentReported = false;
     bool m_overflow = false;
     double m_vdVolts = 0.0;
     double m_idAmps = 0.0;
+    double m_paTempRaw = -1.0;
     int m_txPowerPercent = 0;
     std::int64_t m_lastPttPollMs = 0;
     static constexpr int kPttPollMs = 250;
+    static constexpr int kPttIdlePollMs = 550;
+    static constexpr int kPttTxPollMs = 250;
+    static constexpr int kPttFastKeyOnPollMs = 100;
+    static constexpr int kPttFastKeyOnWindowMs = 1500;
+    static constexpr int kPttFastKeyOffPollMs = 60;
+    static constexpr int kPttFastKeyOffWindowMs = 300;
+    static constexpr qint64 kInteractiveQuietWindowMs = 350;
+    static constexpr qint64 kTxMoniTailMs = 400;
+    static constexpr qint64 kTransceiveActiveWindowMs = 30'000;
+    static constexpr int kTransceiveBackoffSeconds = 12;
+    static constexpr qint64 kDualTransceiveMinIntervalMs = 100;
+    qint64 m_txSpeakerMuteUntilMs = 0;
+    bool m_monitorConfirmedOff = false;
+    qint64 m_lastTransceiveAtMs = -1;
+    qint64 m_lastDualTransceivePollMs = 0;
+    std::optional<CivMode> m_pendingMode;
+    int m_dualControlPollPhase = 0;
     int m_nrEnableSent = -1;
     int m_nbEnableSent = -1;
     int m_anfEnableSent = -1;
@@ -501,7 +564,10 @@ private:
     bool    m_xitOn = false;
     int     m_ritOffsetHz = 0;
     std::optional<bool> m_repeaterToneOn;
+    std::optional<bool> m_repeaterTsqlOn;
+    QString m_basicTsqlRequestedMode;
     std::optional<double> m_repeaterToneHz;
+    bool m_squelchOpen = false;
     std::optional<icom::RepeaterOffsetDirection> m_repeaterOffsetDirection;
     std::optional<int> m_repeaterOffsetHz;
     std::optional<std::uint8_t> m_repeaterAccess;
