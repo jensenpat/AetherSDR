@@ -467,7 +467,10 @@ private:
     QTimer* m_civPaceTimer = nullptr;
     QTimer* m_civDetectTimer = nullptr;
     static constexpr int kCivDetectIntervalMs = 1000;
-    static constexpr int kCivDetectMaxAttempts = 5;
+    // Covers slow CI-V serial-pipe readiness on fast WAN reconnects (~6 s on
+    // IC-7851) and aligns with the 10-15 s normal command-readiness window.
+    static constexpr int kCivDetectMaxAttempts = 15;
+    static constexpr int kCivDetectWakeMaxAttempts = 20;
     bool m_scopeStarted = false;
 
     ScopeDecoder m_scope;

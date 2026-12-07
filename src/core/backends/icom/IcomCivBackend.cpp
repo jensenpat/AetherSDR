@@ -1654,7 +1654,8 @@ void IcomCivBackend::requestCivIdentity(std::uint64_t sessionGeneration)
         || m_civReported != 0 || m_civAmbiguous) {
         return;
     }
-    const int maxAttempts = m_waitingForWake ? 20 : kCivDetectMaxAttempts;
+    const int maxAttempts = m_waitingForWake ? kCivDetectWakeMaxAttempts
+                                             : kCivDetectMaxAttempts;
     if (m_civDetectAttempts >= maxAttempts) {
         m_civDetectTimer->stop();
         qCWarning(lcIcomAddr) << "CI-V identification failed after"
