@@ -373,13 +373,13 @@ int main(int argc, char** argv)
                   "unknown IC-705 frequency declines an ATT write");
             for (const auto hz : {74'799'999ULL, 74'800'000ULL, 145'500'000ULL, 14'200'000ULL}) {
                 IcomCivBackendTestAccess::frequencyReply(att, hz);
-                const int before = writes;
-                const auto queued = IcomCivBackendTestAccess::queuedRequestCount(att);
+                IcomCivBackendTestAccess::clearQueue(att);
                 att.setPanAttenuator({}, 1);
                 const bool available = hz < 74'800'000;
-                check(writes == before + int(available)
-                          && (available || IcomCivBackendTestAccess::queuedRequestCount(att) == queued),
-                      "ATT writes and optimistic state follow confirmed IC-705 receive range");
+                const bool attQueued = IcomCivBackendTestAccess::queuedFrame(
+                    att, cmdSetAttenuator(ic705->civAddress, 20));
+                check(writes == 0 && attQueued == available,
+                      "ATT writes follow confirmed IC-705 receive range without optimistic emission");
             }
             check(labelCounts == QList<int>{2, 1, 2},
                   "ATT availability changes once per confirmed range crossing");

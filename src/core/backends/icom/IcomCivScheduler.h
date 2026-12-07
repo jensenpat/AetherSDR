@@ -132,6 +132,8 @@ public:
 
     void setLinkMetrics(int rttMs, int jitterMs) noexcept;
     [[nodiscard]] int readTimeoutMs() const noexcept { return m_readTimeoutMs; }
+    [[nodiscard]] int pipelinedReadGapMs() const noexcept;
+    [[nodiscard]] std::int64_t nextDispatchDelayMs(std::int64_t nowMs) const noexcept;
     void setMaxReadInFlight(std::size_t maxReads) noexcept;
     [[nodiscard]] std::size_t maxReadInFlight() const noexcept { return m_maxReadInFlight; }
     void setInteractiveQuietUntil(std::int64_t nowMs, std::int64_t durationMs) noexcept;
@@ -155,6 +157,9 @@ public:
     [[nodiscard]] bool hasQueuedOrInFlight(std::string_view key) const noexcept;
 
     static constexpr int kSlotMs = 25;
+    static constexpr int kMinPipelinedReadGapLanMs = 15;
+    static constexpr int kMinPipelinedReadGapWanMs = 20;
+    static constexpr int kWanRttThresholdMs = 60;
     static constexpr int kReadTimeoutMs = 350;
     static constexpr int kMaxReadTimeoutMs = 2500;
     static constexpr std::size_t kMaxReadInFlightLimit = 3;
@@ -206,6 +211,7 @@ private:
     std::int64_t m_lastDispatchMs = 0;
     std::int64_t m_lastReplyAtMs = -1;
     std::int64_t m_interactiveQuietUntilMs = 0;
+    int m_lastRttMs = -1;
     int m_readTimeoutMs = kReadTimeoutMs;
     std::size_t m_maxReadInFlight = 1;
     bool m_txActive = false;

@@ -265,7 +265,12 @@ IcomCivBackend::IcomCivBackend(QObject* parent)
 {
     m_clock.start();
     m_diagnosticInstanceId = QUuid::createUuid().toString(QUuid::WithoutBraces);
-    m_civScheduler.setMaxReadInFlight(IcomCivScheduler::kMaxReadInFlightLimit);
+    m_civScheduler.setMaxReadInFlight(1);
+
+    m_civPaceTimer = new QTimer(this);
+    m_civPaceTimer->setSingleShot(true);
+    m_civPaceTimer->setTimerType(Qt::PreciseTimer);
+    connect(m_civPaceTimer, &QTimer::timeout, this, [this]() { pumpCiv(nowMs()); });
 
     m_tuneTimer = new QTimer(this);
     m_tuneTimer->setTimerType(Qt::PreciseTimer);
@@ -280,6 +285,9 @@ qint64 IcomCivBackend::nowMs() const
 
 IcomCivBackend::~IcomCivBackend()
 {
+    if (m_civPaceTimer) {
+        m_civPaceTimer->stop();
+    }
     cancelPendingHostLookup();
     stopAndDestroySession();
     finishAx25PostResampleCapture();
@@ -1153,8 +1161,16 @@ void IcomCivBackend::disconnectRadio()
     m_lanOutputUnknownWarned = false;
     m_lastScopeRejectionWarningAt.reset();
     m_meters.reset();
+    if (m_civPaceTimer) {
+        m_civPaceTimer->stop();
+    }
+    m_connectHydrating = false;
+    m_connectHydrateUntilMs = 0;
+    m_memoryPendingSlots.clear();
+    m_memoryRefreshActive = false;
     m_civScheduler.setTxActive(false);
     m_civScheduler.setInteractiveQuietUntil(0, 0);
+    updateReadPipelineWidth();
     terminateScheduler(IcomCivScheduler::TerminalOutcome::Cancelled,
                        SchedulerWaiterOutcome::Cancelled);
     m_schedulerTimeoutsReported = 0;
@@ -1229,6 +1245,9 @@ void IcomCivBackend::sendConnectReadBurst()
         return;
     if (m_civDetectTimer)
         m_civDetectTimer->stop();
+    m_connectHydrating = true;
+    m_connectHydrateUntilMs = nowMs() + kConnectHydrateMaxMs;
+    updateReadPipelineWidth();
 
     const auto queueStartupRead = [this](const std::vector<std::uint8_t>& frame) {
         queueRead(frame, semanticKey(frame), IcomCivScheduler::Priority::Maintenance);
@@ -1357,11 +1376,26 @@ void IcomCivBackend::sendConnectReadBurst()
 
 }
 
+void IcomCivBackend::updateReadPipelineWidth()
+{
+    const bool bulkPhase = m_memoryRefreshActive || m_connectHydrating;
+    if (!bulkPhase) {
+        m_civScheduler.setMaxReadInFlight(1);
+        return;
+    }
+    const bool wanLink = m_link.rttMs > IcomCivScheduler::kWanRttThresholdMs;
+    const std::size_t width = (wanLink || hasDualReceivers()) ? 2 : 3;
+    m_civScheduler.setMaxReadInFlight(width);
+}
+
 int IcomCivBackend::queueMemorySnapshot(const MemoryProfile& profile, int selectedGroup)
 {
     if (!m_session || !m_model) {
         return 0;
     }
+    m_memoryPendingSlots.clear();
+    const auto& history = m_civScheduler.recentTransactions();
+    m_memoryLastEventId = history.empty() ? 0 : history.back().eventId;
     int queued = 0;
     const int firstGroup = profile.firstGroup < 0 ? -1
         : (selectedGroup >= profile.firstGroup ? selectedGroup : profile.firstGroup);
@@ -1375,13 +1409,67 @@ int IcomCivBackend::queueMemorySnapshot(const MemoryProfile& profile, int select
             if (!parsed || parsed->data.empty()) {
                 continue;
             }
-            queueRead(frame,
-                      "memory." + std::to_string(group) + "." + std::to_string(channel),
-                      IcomCivScheduler::Priority::Maintenance, 0, parsed->data);
+            const std::string key = "memory." + std::to_string(group) + "." + std::to_string(channel);
+            m_memoryPendingSlots[key] = PendingMemorySlot{group, channel, 1, false};
+            queueRead(frame, key, IcomCivScheduler::Priority::Maintenance, 0, parsed->data);
             ++queued;
         }
     }
     return queued;
+}
+
+void IcomCivBackend::processMemoryRefreshRetries()
+{
+    if (!m_memoryRefreshActive || !m_session || !m_model || !profileFor(*m_model).memory) {
+        return;
+    }
+    const MemoryProfile& memory = *profileFor(*m_model).memory;
+    const auto& history = m_civScheduler.recentTransactions();
+    for (const auto& event : history) {
+        if (event.eventId <= m_memoryLastEventId) {
+            continue;
+        }
+        m_memoryLastEventId = event.eventId;
+        if (event.completion != IcomCivScheduler::Completion::Timeout
+            || !event.key.starts_with("memory.")) {
+            continue;
+        }
+        const auto it = m_memoryPendingSlots.find(event.key);
+        if (it == m_memoryPendingSlots.end() || it->second.exhausted) {
+            continue;
+        }
+        if (it->second.attempts < kMaxMemoryReadAttempts) {
+            ++it->second.attempts;
+            const std::vector<std::uint8_t> frame = cmdReadMemory(
+                m_session->civAddress(), memory.dialect, it->second.group, it->second.channel);
+            const std::optional<CivFrame> parsed = parseFrame(frame);
+            if (parsed && !parsed->data.empty()) {
+                qCDebug(lcIcomCiv) << "retrying timed-out memory slot"
+                                   << QString::fromStdString(event.key)
+                                   << "attempt" << it->second.attempts
+                                   << "of" << kMaxMemoryReadAttempts;
+                queueRead(frame, event.key, IcomCivScheduler::Priority::Maintenance,
+                          0, parsed->data);
+            } else {
+                it->second.exhausted = true;
+            }
+        } else {
+            it->second.exhausted = true;
+        }
+    }
+
+    int exhaustedCount = 0;
+    for (const auto& [slotKey, slot] : m_memoryPendingSlots) {
+        (void)slotKey;
+        if (slot.exhausted) {
+            ++exhaustedCount;
+        }
+    }
+    if (m_memoryPendingSlots.empty()) {
+        finishMemoryRefresh(true);
+    } else if (exhaustedCount == static_cast<int>(m_memoryPendingSlots.size())) {
+        finishMemoryRefresh(false);
+    }
 }
 
 void IcomCivBackend::refreshMemories(const QString& groupName)
@@ -1423,8 +1511,11 @@ void IcomCivBackend::refreshMemories(const QString& groupName)
     m_memoryRefreshTotal = queueMemorySnapshot(memory, selectedGroup);
     if (m_memoryRefreshTotal == 0) {
         m_memoryRefreshActive = false;
+        m_memoryPendingSlots.clear();
+        updateReadPipelineWidth();
         return;
     }
+    updateReadPipelineWidth();
     emit memoryRefreshStarted(m_memoryRefreshTotal);
     pumpCiv(nowMs());
     QTimer::singleShot(30'000, this, [this, generation]() {
@@ -1436,6 +1527,10 @@ void IcomCivBackend::refreshMemories(const QString& groupName)
 
 void IcomCivBackend::finishMemoryRefreshWhenDrained(quint64 generation)
 {
+    if (!m_memoryRefreshActive || generation != m_memoryRefreshGeneration) {
+        return;
+    }
+    processMemoryRefreshRetries();
     if (!m_memoryRefreshActive || generation != m_memoryRefreshGeneration) {
         return;
     }
@@ -1454,6 +1549,8 @@ void IcomCivBackend::finishMemoryRefresh(bool success)
         return;
     }
     m_memoryRefreshActive = false;
+    m_memoryPendingSlots.clear();
+    updateReadPipelineWidth();
     emit memoryRefreshFinished(success, m_memoryRefreshReplies.size(), m_memoryRefreshTotal);
 }
 
@@ -1747,7 +1844,15 @@ void IcomCivBackend::onSessionDisconnected(const QString& reason)
         recordIncident(QStringLiteral("session-disconnected"), reason);
     }
     m_connected = false;
+    if (m_civPaceTimer) {
+        m_civPaceTimer->stop();
+    }
+    m_connectHydrating = false;
+    m_connectHydrateUntilMs = 0;
+    m_memoryPendingSlots.clear();
+    m_memoryRefreshActive = false;
     m_civScheduler.setTxActive(false);
+    updateReadPipelineWidth();
     m_txSpeakerMuteUntilMs = 0;
     m_pendingMode.reset();
     ++m_sessionGeneration;
@@ -3691,13 +3796,28 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
             if (index < 0) {
                 return;
             }
-            const auto publishMemory = [this, index](const MemoryDelta& delta) {
+            const std::string slotKey = "memory." + std::to_string(memory->group)
+                + "." + std::to_string(memory->channel);
+            const auto publishMemory = [this, index, slotKey](const MemoryDelta& delta) {
                 emit memoryChanged(delta);
-                if (m_memoryRefreshActive && !m_memoryRefreshReplies.contains(index)) {
-                    m_memoryRefreshReplies.insert(index);
-                    emit memoryRefreshProgress(m_memoryRefreshReplies.size(), m_memoryRefreshTotal);
-                    if (m_memoryRefreshReplies.size() == m_memoryRefreshTotal) {
+                if (m_memoryRefreshActive) {
+                    m_memoryPendingSlots.erase(slotKey);
+                    m_civScheduler.cancelQueued(slotKey);
+                    if (!m_memoryRefreshReplies.contains(index)) {
+                        m_memoryRefreshReplies.insert(index);
+                        emit memoryRefreshProgress(m_memoryRefreshReplies.size(), m_memoryRefreshTotal);
+                    }
+                    int exhaustedCount = 0;
+                    for (const auto& [k, slot] : m_memoryPendingSlots) {
+                        (void)k;
+                        if (slot.exhausted) {
+                            ++exhaustedCount;
+                        }
+                    }
+                    if (m_memoryPendingSlots.empty()) {
                         finishMemoryRefresh(true);
+                    } else if (exhaustedCount == static_cast<int>(m_memoryPendingSlots.size())) {
+                        finishMemoryRefresh(false);
                     }
                 }
             };
@@ -4757,6 +4877,28 @@ void IcomCivBackend::pumpCiv(qint64 nowMs)
             }
         }
     }
+    if (m_memoryRefreshActive) {
+        processMemoryRefreshRetries();
+        if (m_memoryRefreshActive && !m_civScheduler.idle()) {
+            // Dispatch any freshly re-queued retry slot immediately if ready.
+            if (const auto retryDispatch = m_civScheduler.takeNext(nowMs)) {
+                traceCiv(true, retryDispatch->frame, false);
+                m_session->sendCiv(retryDispatch->frame, retryDispatch->txCommand, {});
+            }
+        }
+    }
+    if (m_connectHydrating && (m_civScheduler.idle() || nowMs >= m_connectHydrateUntilMs)) {
+        m_connectHydrating = false;
+        updateReadPipelineWidth();
+    }
+    if (m_civPaceTimer) {
+        const std::int64_t nextDelay = m_civScheduler.nextDispatchDelayMs(nowMs);
+        if (nextDelay > 0) {
+            m_civPaceTimer->start(static_cast<int>(nextDelay));
+        } else {
+            m_civPaceTimer->stop();
+        }
+    }
     serviceSchedulerWaiters(nowMs);
 }
 
@@ -5050,6 +5192,10 @@ void IcomCivBackend::sendUserCommand(const std::vector<std::uint8_t>& frame,
     if (!m_session || !m_connected)
         return;
     const qint64 now = nowMs();
+    if (m_connectHydrating) {
+        m_connectHydrating = false;
+        updateReadPipelineWidth();
+    }
     m_civScheduler.setInteractiveQuietUntil(now, kInteractiveQuietWindowMs);
     m_meters.noteUserCommand(now);
     const std::string key = semanticKey(frame);
@@ -5611,9 +5757,6 @@ void IcomCivBackend::setPanAttenuator(const QString& id, int step)
     const auto cmd = cmdSetAttenuator(addr, steps[static_cast<std::size_t>(wanted)].db);
     sendUserCommand(hasDualReceivers()
         ? receiverCommand(cmd, static_cast<std::uint8_t>(receiver)) : cmd);
-    if (!hasDualReceivers()) {
-        emit panAttenuatorChanged(panId(), wanted);
-    }
     if (m_session) {
         const auto preampRead = cmdReadFunction(addr, func::kPreamp);
         queueFrontEndInterlockRead(hasDualReceivers()
@@ -8145,6 +8288,7 @@ void IcomCivBackend::onLinkTick()
     m_civScheduler.setLinkMetrics(s.control.rttMs, s.control.jitterMs);
 
     m_link = out;
+    updateReadPipelineWidth();
     emit linkStatsUpdated(out);
 
     const IcomCivScheduler::Stats schedulerStats = m_civScheduler.stats();

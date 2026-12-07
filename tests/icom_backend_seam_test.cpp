@@ -274,6 +274,23 @@ struct IcomCivBackendTestAccess {
     {
         return b.m_civScheduler.stats().inFlightCount;
     }
+    static std::size_t maxReadInFlight(const IcomCivBackend& b)
+    {
+        return b.m_civScheduler.maxReadInFlight();
+    }
+    static void pumpAt(IcomCivBackend& b, qint64 atMs)
+    {
+        b.pumpCiv(atMs);
+    }
+    static void setMemoryImportSource(IcomCivBackend& b, const QString& source)
+    {
+        b.m_memoryImportSource = source;
+    }
+    static int memorySlotAttempts(const IcomCivBackend& b, const std::string& key)
+    {
+        const auto it = b.m_memoryPendingSlots.find(key);
+        return it == b.m_memoryPendingSlots.end() ? 0 : it->second.attempts;
+    }
     static int pttPollInterval(const IcomCivBackend& b, qint64 now)
     {
         return b.pttPollIntervalMs(now);
@@ -2812,14 +2829,99 @@ void testStage2bTransportAndHostname()
 
 void testStage2bSchedulerPttAndTransceive()
 {
-    // G2-1 & G7-6: pumpCiv() pipelines up to 3 concurrent read-only transactions.
+    // G2-1 & G7-6 (Bug A fix): steady-state uses maxReadInFlight=1; connect hydration
+    // raises to 3 on LAN (paced at 15 ms, never 0 ms burst) or 2 on WAN (>60 ms RTT),
+    // and first operator command returns immediately to 1.
     {
         IcomCivBackend backend;
         Access::prepare(backend, "IC-705");
+        check(Access::maxReadInFlight(backend) == 1,
+              "steady-state operation keeps maxReadInFlight at 1");
         Access::sendConnectReadBurst(backend);
-        Access::pumpNextSlot(backend);
-        check(Access::inFlightCount(backend) == IcomCivScheduler::kMaxReadInFlightLimit,
-              "pumpCiv fills all 3 pipelined read slots immediately");
+        check(Access::maxReadInFlight(backend) == IcomCivScheduler::kMaxReadInFlightLimit,
+              "LAN connect hydration widens read pipeline to 3");
+        const qint64 t0 = Access::now(backend) + 100;
+        Access::pumpAt(backend, t0);
+        check(Access::inFlightCount(backend) == 1,
+              "paced pipeline dispatches only 1 read at t0 (no 0 ms back-to-back burst)");
+        Access::pumpAt(backend, t0 + 15);
+        check(Access::inFlightCount(backend) == 2,
+              "second pipelined read dispatches after 15 ms LAN spacing");
+        Access::pumpAt(backend, t0 + 30);
+        check(Access::inFlightCount(backend) == 3,
+              "third pipelined read dispatches after another 15 ms LAN spacing");
+
+        // WAN metrics (>60 ms RTT) cap bulk pipeline to 2.
+        Access::setControlMetrics(backend, 100, 5);
+        Access::linkTick(backend);
+        check(Access::maxReadInFlight(backend) == 2,
+              "WAN link (>60 ms RTT) caps bulk read pipeline at 2");
+
+        // First operator command immediately ends hydration burst and drops pipeline to 1.
+        backend.setSliceAudioGain(0, 50);
+        check(Access::maxReadInFlight(backend) == 1,
+              "operator command exits connect hydration and returns maxReadInFlight to 1");
+    }
+
+    // Bug A fix: refreshMemories() retries timed-out 1A 00 slots up to 3 attempts
+    // and finishes cleanly without stalling 30 s.
+    {
+        IcomCivBackend backend;
+        Access::prepare(backend, "IC-7300MK2");
+        Access::setMemoryImportSource(backend, QStringLiteral("icom:mk2-retry-test"));
+        QSignalSpy finishedSpy(&backend, &IRadioBackend::memoryRefreshFinished);
+        backend.refreshMemories({});
+        check(Access::maxReadInFlight(backend) == 3,
+              "LAN memory refresh activates 3-slot paced read pipeline");
+
+        // Reply blank to channels 2..99, leaving channel 1 unanswered so it times out.
+        for (int ch = 2; ch <= 99; ++ch) {
+            const std::uint8_t hi = encodeBcdByte(ch / 100);
+            const std::uint8_t lo = encodeBcdByte(ch % 100);
+            Access::deliver(backend, frame(cmd::kSetting, 0x00, {hi, lo, 0xFF}));
+        }
+        check(finishedSpy.isEmpty(), "refresh waits while channel 1 is still pending");
+        // Advance past kReadTimeoutMs (350 ms) to trigger channel 1 timeout + retry attempt 2.
+        const qint64 tTimeout = Access::now(backend) + IcomCivScheduler::kReadTimeoutMs + 50;
+        Access::pumpAt(backend, tTimeout);
+        check(Access::memorySlotAttempts(backend, "memory.-1.1") == 2,
+              "timed-out memory slot automatically re-queues for attempt 2");
+        check(finishedSpy.isEmpty(), "refresh stays active during attempt 2");
+        // Reply blank to channel 1 on attempt 2 -> 99/99 succeeds immediately!
+        Access::deliver(backend, frame(cmd::kSetting, 0x00, {0x00, 0x01, 0xFF}));
+        check(finishedSpy.size() == 1 && finishedSpy.last().at(0).toBool()
+                  && finishedSpy.last().at(1).toInt() == 99
+                  && finishedSpy.last().at(2).toInt() == 99,
+              "memory slot retry recovers 99/99 with success=true");
+        check(Access::maxReadInFlight(backend) == 1,
+              "finishing memory refresh restores steady-state maxReadInFlight=1");
+
+        // Now verify exhaustion on a fresh backend: if channel 1 times out all
+        // 3 attempts, refresh finishes immediately with success=false (98/99)
+        // instead of stalling 30 s.
+        IcomCivBackend exhaustBackend;
+        Access::prepare(exhaustBackend, "IC-7300MK2");
+        Access::setMemoryImportSource(exhaustBackend, QStringLiteral("icom:mk2-exhaust-test"));
+        QSignalSpy exhaustSpy(&exhaustBackend, &IRadioBackend::memoryRefreshFinished);
+        exhaustBackend.refreshMemories({});
+        for (int ch = 2; ch <= 99; ++ch) {
+            const std::uint8_t hi = encodeBcdByte(ch / 100);
+            const std::uint8_t lo = encodeBcdByte(ch % 100);
+            Access::deliver(exhaustBackend, frame(cmd::kSetting, 0x00, {hi, lo, 0xFF}));
+        }
+        qint64 t = Access::now(exhaustBackend) + IcomCivScheduler::kReadTimeoutMs + 50;
+        Access::pumpAt(exhaustBackend, t); // attempt 1 -> 2
+        t += IcomCivScheduler::kReadTimeoutMs + 50;
+        Access::pumpAt(exhaustBackend, t); // attempt 2 -> 3
+        check(Access::memorySlotAttempts(exhaustBackend, "memory.-1.1") == 3
+                  && exhaustSpy.isEmpty(),
+              "memory slot advances to attempt 3 before exhausting");
+        t += IcomCivScheduler::kReadTimeoutMs + 50;
+        Access::pumpAt(exhaustBackend, t); // attempt 3 times out -> exhausted & finished!
+        check(exhaustSpy.size() == 1 && !exhaustSpy.last().at(0).toBool()
+                  && exhaustSpy.last().at(1).toInt() == 98
+                  && exhaustSpy.last().at(2).toInt() == 99,
+              "exhausting 3 attempts finishes refresh cleanly (98/99) without 30 s stall");
     }
 
     // G2-7: identity probe 19 00 is queued at Operator priority.
@@ -3006,17 +3108,19 @@ void testStage2bControlsRepeatersAndMeters()
         check(!meterSpy.isEmpty() && meterSpy.last().at(0).toString() == QLatin1String("RAD:PATEMP"),
               "1A D6 PA temperature reply publishes RAD:PATEMP meterUpdate");
 
-        // G1-10: Principle II — mode, filter preset, preamp, and AF gain do NOT emit optimistically;
-        // ANF clicks are never silently swallowed.
+        // G1-10 & Bug D: Principle II — mode, filter preset, preamp, ATT, and AF gain
+        // do NOT emit optimistically; ANF clicks are never silently swallowed.
         Access::forget(backend);
         sliceSpy.clear();
         QSignalSpy preampSpy(&backend, &IRadioBackend::panPreampChanged);
+        QSignalSpy attSpy(&backend, &IRadioBackend::panAttenuatorChanged);
         backend.setSliceMode(0, QStringLiteral("LSB"));
         backend.setSliceFilterPreset(0, 2);
         backend.setPanPreamp(QStringLiteral("0"), 1);
+        backend.setPanAttenuator(QStringLiteral("0"), 1);
         backend.setSliceAudioGain(0, 60);
-        check(sliceSpy.isEmpty() && preampSpy.isEmpty(),
-              "Principle II: mode, filter preset, preamp, and AF gain emit zero optimistic deltas");
+        check(sliceSpy.isEmpty() && preampSpy.isEmpty() && attSpy.isEmpty(),
+              "Principle II: mode, filter preset, preamp, ATT, and AF gain emit zero optimistic deltas");
 
         Access::forget(backend);
         backend.setSliceAutoNotch(0, true);

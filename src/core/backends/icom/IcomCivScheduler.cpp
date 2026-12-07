@@ -7,6 +7,7 @@ namespace AetherSDR::icom {
 
 void IcomCivScheduler::setLinkMetrics(int rttMs, int jitterMs) noexcept
 {
+    m_lastRttMs = rttMs;
     if (rttMs < 0) {
         m_readTimeoutMs = kReadTimeoutMs;
         m_stats.readTimeoutMs = m_readTimeoutMs;
@@ -19,6 +20,70 @@ void IcomCivScheduler::setLinkMetrics(int rttMs, int jitterMs) noexcept
     m_readTimeoutMs = static_cast<int>(std::clamp<std::int64_t>(
         computed, kReadTimeoutMs, kMaxReadTimeoutMs));
     m_stats.readTimeoutMs = m_readTimeoutMs;
+}
+
+int IcomCivScheduler::pipelinedReadGapMs() const noexcept
+{
+    return m_lastRttMs > kWanRttThresholdMs
+        ? kMinPipelinedReadGapWanMs
+        : kMinPipelinedReadGapLanMs;
+}
+
+std::int64_t IcomCivScheduler::nextDispatchDelayMs(std::int64_t nowMs) const noexcept
+{
+    if (m_queue.empty()) {
+        return -1;
+    }
+    const bool writeInFlight = hasWriteInFlight();
+    const bool slotClearByReply = m_lastReplyAtMs >= m_lastDispatchMs;
+    std::int64_t minDelay = -1;
+    const auto consider = [&minDelay](std::int64_t delay) {
+        if (delay <= 0) {
+            return;
+        }
+        if (minDelay < 0 || delay < minDelay) {
+            minDelay = delay;
+        }
+    };
+
+    for (const Queued& queued : m_queue) {
+        const bool emergency = queued.request.priority == Priority::Emergency;
+        const bool candidateWrite = isWriteRequest(queued.request);
+        if (!candidateWrite && queued.request.priority >= Priority::Control
+            && m_txActive && !queued.request.allowDuringTx) {
+            continue;
+        }
+
+        std::int64_t wait = std::max<std::int64_t>(0, queued.request.notBeforeMs - nowMs);
+        if (!candidateWrite && queued.request.priority >= Priority::Control
+            && nowMs < m_interactiveQuietUntilMs) {
+            wait = std::max(wait, m_interactiveQuietUntilMs - nowMs);
+        }
+
+        if (!emergency) {
+            if (candidateWrite) {
+                if (!m_inFlight.empty()) {
+                    continue;
+                }
+                if (!slotClearByReply && m_lastDispatchMs > 0) {
+                    wait = std::max(wait, m_lastDispatchMs + kSlotMs - nowMs);
+                }
+            } else {
+                if (writeInFlight || m_inFlight.size() >= m_maxReadInFlight) {
+                    continue;
+                }
+                if (!m_inFlight.empty()) {
+                    if (m_lastDispatchMs > 0) {
+                        wait = std::max(wait, m_lastDispatchMs + pipelinedReadGapMs() - nowMs);
+                    }
+                } else if (!slotClearByReply && m_lastDispatchMs > 0) {
+                    wait = std::max(wait, m_lastDispatchMs + kSlotMs - nowMs);
+                }
+            }
+        }
+        consider(wait);
+    }
+    return minDelay;
 }
 
 void IcomCivScheduler::setMaxReadInFlight(std::size_t maxReads) noexcept
@@ -387,16 +452,16 @@ std::optional<IcomCivScheduler::Dispatch> IcomCivScheduler::takeNext(std::int64_
                 }
             }
 
-            if (m_maxReadInFlight == 1) {
-                if (m_lastDispatchMs > 0 && nowMs - m_lastDispatchMs < kSlotMs) {
+            const bool pipeliningRead = !candidateWrite && !m_inFlight.empty();
+            if (pipeliningRead) {
+                // Pace pipelined reads so half-duplex radio CI-V buses do not
+                // drop frames on 0 ms back-to-back bursts.
+                if (m_lastDispatchMs > 0 && nowMs - m_lastDispatchMs < pipelinedReadGapMs()) {
                     continue;
                 }
-            } else {
-                const bool pipeliningRead = !candidateWrite && !m_inFlight.empty();
-                if (!pipeliningRead && !slotClearByReply
-                    && m_lastDispatchMs > 0 && nowMs - m_lastDispatchMs < kSlotMs) {
-                    continue;
-                }
+            } else if (!slotClearByReply
+                       && m_lastDispatchMs > 0 && nowMs - m_lastDispatchMs < kSlotMs) {
+                continue;
             }
         }
 

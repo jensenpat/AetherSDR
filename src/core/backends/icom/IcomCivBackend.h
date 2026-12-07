@@ -251,8 +251,10 @@ private:
     void applyScopeStartup();
     void sendConnectReadBurst();
     int queueMemorySnapshot(const MemoryProfile& profile, int selectedGroup);
+    void processMemoryRefreshRetries();
     void finishMemoryRefresh(bool success);
     void finishMemoryRefreshWhenDrained(quint64 generation);
+    void updateReadPipelineWidth();
     void publishExtendedRepeaterState();
     bool adoptCivIdentity(std::uint8_t address, std::uint8_t modelId);
     void publishModelControls();
@@ -446,10 +448,23 @@ private:
     StandbyPhase m_standbyPhase = StandbyPhase::Idle;
     bool m_standbyPowerSent = false;
     QString m_standbyOutcome;
+    struct PendingMemorySlot {
+        int group = -1;
+        int channel = 0;
+        int attempts = 0;
+        bool exhausted = false;
+    };
     bool m_memoryRefreshActive = false;
     quint64 m_memoryRefreshGeneration = 0;
     QSet<int> m_memoryRefreshReplies;
     int m_memoryRefreshTotal = 0;
+    std::unordered_map<std::string, PendingMemorySlot> m_memoryPendingSlots;
+    std::uint64_t m_memoryLastEventId = 0;
+    static constexpr int kMaxMemoryReadAttempts = 3;
+    bool m_connectHydrating = false;
+    qint64 m_connectHydrateUntilMs = 0;
+    static constexpr qint64 kConnectHydrateMaxMs = 4000;
+    QTimer* m_civPaceTimer = nullptr;
     QTimer* m_civDetectTimer = nullptr;
     static constexpr int kCivDetectIntervalMs = 1000;
     static constexpr int kCivDetectMaxAttempts = 5;

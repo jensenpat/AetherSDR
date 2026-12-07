@@ -250,6 +250,9 @@ void IcomCivBackend::initializeDualReceivers()
 void IcomCivBackend::sendDualConnectReadBurst()
 {
     if (!m_session || !m_connected || m_dualRestoring) { return; }
+    m_connectHydrating = true;
+    m_connectHydrateUntilMs = nowMs() + kConnectHydrateMaxMs;
+    updateReadPipelineWidth();
     pollDualReceivers();
 
     const std::uint8_t address = m_session->civAddress();

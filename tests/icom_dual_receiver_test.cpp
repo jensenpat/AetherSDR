@@ -110,6 +110,8 @@ struct IcomCivBackendTestAccess {
         identity.data = {model};
         backend.onCivFrame(identity,7);
         (void)backend.m_civScheduler.reset();
+        backend.m_connectHydrating = false;
+        backend.updateReadPipelineWidth();
         backend.m_civTrace.clear();
         backend.m_lanOutputReadStartedAt.reset();
         backend.m_lanOutputUnknownWarned = false;
@@ -488,10 +490,9 @@ void checkLanOutputStartup()
     using Access = IcomCivBackendTestAccess;
     LanOutputStartup delayed(0x8e), unanswered(0x98), rejected(0xb2);
     const auto afIf = cmdReadSetting(0x50, delayed.item);
-    // Saturate all pipelined read slots plus one timeout wave ahead of AF/IF to test queue-wait grace.
-    for (int item = 63; item <= 68; ++item) {
-        Access::queueOperatorMenuRead(delayed.backend, item);
-    }
+    // Queue two operator reads ahead of AF/IF so after one timeout wave, AF/IF still waits.
+    Access::queueOperatorMenuRead(delayed.backend, 63);
+    Access::queueOperatorMenuRead(delayed.backend, 64);
     for (auto* startup : {&delayed, &unanswered, &rejected}) {
         Access::pollLan(startup->backend);
         startup->feedAudio();
@@ -510,10 +511,10 @@ void checkLanOutputStartup()
     Access::pollLan(delayed.backend);
     check(!Access::sent(delayed.backend, afIf) && delayed.warnings.isEmpty(),
           "over five seconds in the startup queue does not warn about an unsent AF/IF read");
-    Access::inject(delayed.backend, {0x1a, 0x05, 0x00, 0x66, 0x00});
+    Access::inject(delayed.backend, {0x1a, 0x05, 0x00, 0x64, 0x00});
     Access::pump(delayed.backend);
     check(Access::inFlightAny(delayed.backend, afIf), "AF/IF gets the first available startup control slot");
-    Access::inject(delayed.backend, {0x1a, 0x05, 0x00, 0x69, 0x00});
+    Access::inject(delayed.backend, {0x1a, 0x05, 0x00, 0x66, 0x00});
     check(Access::inFlightAny(delayed.backend, afIf) && delayed.backend.profileMap().value("lanOutput") == -1,
           "a reply for another menu item leaves AF/IF pending");
     delayed.reply(0);
@@ -569,9 +570,7 @@ void checkLanOutputReconnect()
     startup.feedAudio();
     check(startup.audioFrames == frames, "after a reconnect, audio waits for this session's AF readback");
 
-    Access::queueOperatorMenuRead(startup.backend, 92);  // IC-7610 DATA1/2/3 inputs, filling read pipeline
-    Access::queueOperatorMenuRead(startup.backend, 93);
-    Access::queueOperatorMenuRead(startup.backend, 94);
+    Access::queueOperatorMenuRead(startup.backend, 92);  // IC-7610 DATA1 input
     Access::pollLan(startup.backend);
     Access::expireLanGrace(startup.backend);
     Access::pollLan(startup.backend);
