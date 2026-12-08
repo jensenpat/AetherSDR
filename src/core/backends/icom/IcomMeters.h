@@ -98,8 +98,14 @@ powerCurveForCalibration(MeterCalibration calibration);
 
 class MeterPoller {
 public:
+    static constexpr bool isTxTripletMeter(MeterId id) noexcept
+    {
+        return id == MeterId::Power || id == MeterId::Swr || id == MeterId::Alc;
+    }
+
     void setVisible(MeterId id, bool visible);
     [[nodiscard]] bool isVisible(MeterId id) const;
+    [[nodiscard]] bool isInFlight(MeterId id) const noexcept;
 
     void setTransmitting(bool tx) noexcept;
     [[nodiscard]] bool isTransmitting() const noexcept { return m_transmitting; }
@@ -113,6 +119,8 @@ public:
     [[nodiscard]] std::vector<MeterId> due(std::int64_t nowMs);
 
     void markAnswered(MeterId id, std::int64_t nowMs);
+    void markExpired(MeterId id, std::int64_t nowMs);
+    void resetInFlight(MeterId id) noexcept;
 
     [[nodiscard]] std::int64_t lastReadingAtMs(MeterId id) const;
 
@@ -139,11 +147,16 @@ private:
     };
     [[nodiscard]] State& stateFor(MeterId id);
     [[nodiscard]] const State& stateFor(MeterId id) const;
+    [[nodiscard]] bool anyVisibleTripletInFlight() const noexcept;
+    void syncTripletNextDue(std::int64_t nextDueMs) noexcept;
     void resetMinimumHolds() noexcept;
 
     static constexpr std::size_t kMeterCount = 9;
     std::array<State, kMeterCount> m_state{};
     bool m_transmitting = false;
+    bool m_txTripletActive = false;
+    std::int64_t m_txTripletStartedAtMs = 0;
+    std::int64_t m_txTripletNextDueMs = 0;
     int m_lastPowerRaw = 0;
     int m_linkRttMs = -1;
     std::int64_t m_quietUntilMs = 0;

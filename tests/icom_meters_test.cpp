@@ -1116,6 +1116,89 @@ static void testWfmIsReceiveOnly()
           "an unknown radio is not second-guessed");
 }
 
+static void testPollerPhaseLockedTxTriplet()
+{
+    MeterPoller p;
+    p.setVisible(MeterId::Power, true);
+    p.setVisible(MeterId::Swr, true);
+    p.setVisible(MeterId::Alc, true);
+    p.setVisible(MeterId::Id, true);
+    p.setVisible(MeterId::Comp, true);
+    p.setVisible(MeterId::Vd, true);
+    p.setLinkRttMs(10);  // 80 ms TX triplet cadence
+    p.setTransmitting(true);
+
+    // Cycle 1: all visible TX meters become due immediately at t=1000.
+    const auto c1 = p.due(1000);
+    check(c1.size() == 6 && c1[0] == MeterId::Power && c1[1] == MeterId::Swr
+              && c1[2] == MeterId::Alc,
+          "phase-locked triplet starts together on key-on");
+    p.markAnswered(MeterId::Id, 1050);
+    p.markAnswered(MeterId::Comp, 1060);
+    p.markAnswered(MeterId::Vd, 1070);
+
+    // Staggered replies across 5 cycles must never desynchronize Po/SWR/ALC.
+    std::int64_t cycleStart = 1000;
+    for (int cycle = 0; cycle < 5; ++cycle) {
+        if (cycle > 0) {
+            const auto d = p.due(cycleStart);
+            check(contains(d, MeterId::Power) && contains(d, MeterId::Swr)
+                      && contains(d, MeterId::Alc),
+                  "phase-locked triplet dispatches Po, SWR, and ALC together every cycle");
+        }
+        // Staggered / out-of-order replies: Po at +12, ALC at +26, SWR at +38.
+        p.markAnswered(MeterId::Power, cycleStart + 12);
+        check(!contains(p.due(cycleStart + 20), MeterId::Power),
+              "Po waits for sibling triplet members instead of drifting ahead");
+        p.markAnswered(MeterId::Alc, cycleStart + 26);
+        check(!contains(p.due(cycleStart + 30), MeterId::Power)
+                  && !contains(p.due(cycleStart + 30), MeterId::Alc),
+              "Po and ALC stay phase-locked until SWR completes");
+        p.markAnswered(MeterId::Swr, cycleStart + 38);
+        const std::int64_t nextDue = cycleStart + 38 + 80;
+        check(!contains(p.due(nextDue - 1), MeterId::Power)
+                  && !contains(p.due(nextDue - 1), MeterId::Swr)
+                  && !contains(p.due(nextDue - 1), MeterId::Alc),
+              "entire triplet holds until shared nextDueMs");
+        cycleStart = nextDue;
+    }
+
+    // Dropped reply recovery via markExpired: Po and ALC answer, SWR drops.
+    const auto dropCycle = p.due(cycleStart);
+    check(contains(dropCycle, MeterId::Power) && contains(dropCycle, MeterId::Swr)
+              && contains(dropCycle, MeterId::Alc),
+          "pre-drop cycle dispatches full triplet");
+    p.markAnswered(MeterId::Power, cycleStart + 12);
+    p.markAnswered(MeterId::Alc, cycleStart + 24);
+    check(!contains(p.due(cycleStart + 100), MeterId::Power),
+          "triplet stays locked while missing SWR is still in flight");
+    p.markExpired(MeterId::Swr, cycleStart + 350);
+    const auto recovered = p.due(cycleStart + 350);
+    check(contains(recovered, MeterId::Power) && contains(recovered, MeterId::Swr)
+              && contains(recovered, MeterId::Alc),
+          "markExpired on dropped SWR recovers and fires full triplet immediately");
+
+    // Pure kInFlightTimeoutMs timeout recovery inside due() without markExpired.
+    p.markAnswered(MeterId::Power, cycleStart + 362);
+    p.markAnswered(MeterId::Swr, cycleStart + 374);
+    const std::int64_t timeoutAt = cycleStart + 350 + MeterPoller::kInFlightTimeoutMs;
+    const auto timeoutRecovered = p.due(timeoutAt);
+    check(contains(timeoutRecovered, MeterId::Power)
+              && contains(timeoutRecovered, MeterId::Swr)
+              && contains(timeoutRecovered, MeterId::Alc),
+          "kInFlightTimeoutMs expires lost ALC and resumes synchronized triplet");
+
+    // resetInFlight also recovers cleanly without stalling the triplet.
+    p.markAnswered(MeterId::Power, timeoutAt + 12);
+    p.markAnswered(MeterId::Swr, timeoutAt + 24);
+    p.resetInFlight(MeterId::Alc);
+    const auto resetRecovered = p.due(timeoutAt + 30);
+    check(contains(resetRecovered, MeterId::Power)
+              && contains(resetRecovered, MeterId::Swr)
+              && contains(resetRecovered, MeterId::Alc),
+          "resetInFlight unblocks the synchronized triplet cleanly");
+}
+
 int main()
 {
     testInterpolation();
@@ -1129,6 +1212,7 @@ int main()
     testPollerVisibilityIsImmediate();
     testPolledTxMeterMinimumHold();
     testPollerTxImmediateAndAdaptiveCadence();
+    testPollerPhaseLockedTxTriplet();
     testModelTable();
     testUnknownModelIsConservative();
     testCapabilityProfiles();

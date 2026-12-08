@@ -57,6 +57,7 @@ public:
     void connectRadio(const RadioConnectRequest& request) override;
     void disconnectRadio() override;
     void disconnectRadio(const RadioDisconnectRequest& request) override;
+    void retireReceiveData() override;
     [[nodiscard]] bool isConnected() const override;
 
     void setActiveSlice(int sliceId) override;
@@ -207,6 +208,15 @@ private:
     void publishModeList();
     void publishMeterDefs();
     void clearForwardPower();
+    void updateSessionTxLowLatencyMode();
+    void resetReceiveMeterLeases(bool active);
+    void ensureReceiveMeterLeases();
+    [[nodiscard]] bool shouldBatchTxTriplet(MeterId id) const noexcept;
+    [[nodiscard]] bool txTripletComplete() const noexcept;
+    void markTxTripletSettled(MeterId id);
+    void stageTxTripletMeter(MeterId id, double value);
+    void flushTxTripletBatch();
+    void discardTxTripletBatch();
     bool refuseKeyingInReceiveOnlyMode();
     void sendUserCommand(const std::vector<std::uint8_t>& frame,
                          const std::optional<TxCoordinator::Command>& command = {},
@@ -483,6 +493,7 @@ private:
     std::unique_ptr<Resampler> m_txResampler;
     TxCoordinator::Context m_txAudioContext;
     TxCoordinator::Context m_tuneContext;
+    TxAudioSource m_lastTxAudioSource = TxAudioSource::Microphone;
     int m_txResamplerFromHz = 0;
     int m_txResamplerToHz = 0;
     static constexpr int kRadioAudioRateHz  = 48000;
@@ -493,6 +504,33 @@ private:
     QTimer* m_meterTimer = nullptr;
     QTimer* m_linkTimer = nullptr;
     QTimer* m_tuneTimer = nullptr;
+    QTimer* m_txTripletFlushTimer = nullptr;
+
+    struct PendingTxTriplet {
+        std::optional<double> power;
+        std::optional<double> swr;
+        std::optional<double> alc;
+        bool powerSettled = false;
+        bool swrSettled = false;
+        bool alcSettled = false;
+        [[nodiscard]] bool empty() const noexcept
+        {
+            return !power && !swr && !alc;
+        }
+        void clear() noexcept
+        {
+            power.reset();
+            swr.reset();
+            alc.reset();
+            powerSettled = false;
+            swrSettled = false;
+            alcSettled = false;
+        }
+    };
+    static constexpr int kTxTripletFlushFallbackMs = 55;
+    PendingTxTriplet m_txTripletPending;
+    std::shared_ptr<ReceiveDataEpoch> m_receiveSessionEpoch;
+    std::array<std::shared_ptr<ReceiveDataEpoch>, 9> m_meterDefinitionEpochs{};
 
     QString m_deviceName;
     QString m_memoryImportSource;

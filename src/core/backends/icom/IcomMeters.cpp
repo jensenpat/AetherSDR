@@ -310,14 +310,44 @@ const MeterPoller::State& MeterPoller::stateFor(MeterId id) const { return m_sta
 void MeterPoller::setVisible(MeterId id, bool visible)
 {
     State& s = stateFor(id);
-    if (s.visible == visible)
+    if (s.visible == visible) {
         return;
+    }
     s.visible = visible;
     s.nextDueMs = 0;
     s.inFlight = false;
+    if (m_transmitting && isTxTripletMeter(id)) {
+        if (visible && !m_txTripletActive) {
+            syncTripletNextDue(0);
+        } else if (!visible && m_txTripletActive && !anyVisibleTripletInFlight()) {
+            m_txTripletActive = false;
+            syncTripletNextDue(0);
+        }
+    }
 }
 
 bool MeterPoller::isVisible(MeterId id) const { return stateFor(id).visible; }
+
+bool MeterPoller::isInFlight(MeterId id) const noexcept { return stateFor(id).inFlight; }
+
+bool MeterPoller::anyVisibleTripletInFlight() const noexcept
+{
+    for (const MeterId member : {MeterId::Power, MeterId::Swr, MeterId::Alc}) {
+        const State& s = stateFor(member);
+        if (s.visible && s.inFlight) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void MeterPoller::syncTripletNextDue(std::int64_t nextDueMs) noexcept
+{
+    m_txTripletNextDueMs = nextDueMs;
+    for (const MeterId member : {MeterId::Power, MeterId::Swr, MeterId::Alc}) {
+        stateFor(member).nextDueMs = nextDueMs;
+    }
+}
 
 void MeterPoller::setTransmitting(bool tx) noexcept
 {
@@ -325,6 +355,9 @@ void MeterPoller::setTransmitting(bool tx) noexcept
         return;
     }
     m_transmitting = tx;
+    m_txTripletActive = false;
+    m_txTripletStartedAtMs = 0;
+    m_txTripletNextDueMs = 0;
     if (tx) {
         clearUserGuard();
     } else {
@@ -405,6 +438,25 @@ std::vector<MeterId> MeterPoller::due(std::int64_t nowMs)
         return out;
     }
 
+    if (m_transmitting) {
+        bool expiredTripletMember = false;
+        for (const MeterId member : {MeterId::Power, MeterId::Swr, MeterId::Alc}) {
+            State& s = stateFor(member);
+            if (s.visible && s.inFlight && nowMs - s.sentAtMs >= kInFlightTimeoutMs) {
+                s.inFlight = false;
+                expiredTripletMember = true;
+            }
+        }
+        if (m_txTripletActive && !anyVisibleTripletInFlight()) {
+            m_txTripletActive = false;
+            if (expiredTripletMember) {
+                syncTripletNextDue(
+                    std::max(nowMs, m_txTripletStartedAtMs + pollIntervalMs(MeterId::Power)));
+            }
+        }
+    }
+
+    bool dispatchedTriplet = false;
     const std::span<const MeterId> order = m_transmitting
         ? std::span<const MeterId>(kTxPollOrder)
         : std::span<const MeterId>(kRxPollOrder);
@@ -425,6 +477,17 @@ std::vector<MeterId> MeterPoller::due(std::int64_t nowMs)
             continue;
         }
 
+        if (m_transmitting && isTxTripletMeter(spec->id)) {
+            if (m_txTripletActive || nowMs < m_txTripletNextDueMs) {
+                continue;
+            }
+            s.inFlight = true;
+            s.sentAtMs = nowMs;
+            out.push_back(spec->id);
+            dispatchedTriplet = true;
+            continue;
+        }
+
         if (s.inFlight) {
             if (nowMs - s.sentAtMs < kInFlightTimeoutMs) {
                 continue;
@@ -438,6 +501,10 @@ std::vector<MeterId> MeterPoller::due(std::int64_t nowMs)
         s.sentAtMs = nowMs;
         out.push_back(spec->id);
     }
+    if (dispatchedTriplet) {
+        m_txTripletActive = true;
+        m_txTripletStartedAtMs = nowMs;
+    }
     return out;
 }
 
@@ -445,8 +512,44 @@ void MeterPoller::markAnswered(MeterId id, std::int64_t nowMs)
 {
     State& s = stateFor(id);
     s.inFlight = false;
-    s.nextDueMs = nowMs + pollIntervalMs(id);
     s.answeredAtMs = nowMs;
+    if (m_transmitting && isTxTripletMeter(id)) {
+        if (m_txTripletActive && !anyVisibleTripletInFlight()) {
+            m_txTripletActive = false;
+            syncTripletNextDue(nowMs + pollIntervalMs(MeterId::Power));
+        }
+        return;
+    }
+    s.nextDueMs = nowMs + pollIntervalMs(id);
+}
+
+void MeterPoller::markExpired(MeterId id, std::int64_t nowMs)
+{
+    State& s = stateFor(id);
+    if (!s.inFlight) {
+        return;
+    }
+    s.inFlight = false;
+    if (m_transmitting && isTxTripletMeter(id)) {
+        if (m_txTripletActive && !anyVisibleTripletInFlight()) {
+            m_txTripletActive = false;
+            syncTripletNextDue(
+                std::max(nowMs, m_txTripletStartedAtMs + pollIntervalMs(MeterId::Power)));
+        }
+        return;
+    }
+    s.nextDueMs = nowMs;
+}
+
+void MeterPoller::resetInFlight(MeterId id) noexcept
+{
+    State& s = stateFor(id);
+    s.inFlight = false;
+    if (m_transmitting && isTxTripletMeter(id) && m_txTripletActive
+        && !anyVisibleTripletInFlight()) {
+        m_txTripletActive = false;
+        syncTripletNextDue(0);
+    }
 }
 
 std::int64_t MeterPoller::lastReadingAtMs(MeterId id) const
@@ -460,6 +563,9 @@ void MeterPoller::reset() noexcept
         s = State{};
     }
     m_transmitting = false;
+    m_txTripletActive = false;
+    m_txTripletStartedAtMs = 0;
+    m_txTripletNextDueMs = 0;
     m_lastPowerRaw = 0;
     m_linkRttMs = -1;
     m_quietUntilMs = 0;

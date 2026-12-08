@@ -675,6 +675,7 @@ void IcomCivBackend::syncDualTransmit()
     m_frequencyHz = tx.frequencyHz;
     m_mode = tx.mode;
     m_dataMode = tx.data != 0;
+    updateSessionTxLowLatencyMode();
     m_filter = tx.filter;
     m_dataOffModInput = m_dualModInputs[0];
     m_dataModInput = tx.data > 0 ? m_dualModInputs[tx.data] : -1;

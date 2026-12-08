@@ -133,6 +133,7 @@ public:
     void setLinkMetrics(int rttMs, int jitterMs) noexcept;
     [[nodiscard]] int readTimeoutMs() const noexcept { return m_readTimeoutMs; }
     [[nodiscard]] int pipelinedReadGapMs() const noexcept;
+    [[nodiscard]] int pipelinedReadGapMs(Priority priority) const noexcept;
     [[nodiscard]] std::int64_t nextDispatchDelayMs(std::int64_t nowMs) const noexcept;
     void setMaxReadInFlight(std::size_t maxReads) noexcept;
     [[nodiscard]] std::size_t maxReadInFlight() const noexcept { return m_maxReadInFlight; }
@@ -159,6 +160,9 @@ public:
     static constexpr int kSlotMs = 25;
     static constexpr int kMinPipelinedReadGapLanMs = 15;
     static constexpr int kMinPipelinedReadGapWanMs = 20;
+    static constexpr int kMinTxMeterPipelinedGapMs = 12;
+    static constexpr int kMinTxMeterPipelinedGapWanMs = 18;
+    static constexpr int kTxPipelineWanRttThresholdMs = 50;
     static constexpr int kWanRttThresholdMs = 60;
     static constexpr int kReadTimeoutMs = 350;
     static constexpr int kMaxReadTimeoutMs = 2500;

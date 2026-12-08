@@ -806,6 +806,74 @@ int main()
         check(afterTx2 && afterTx2->key != afterTx->key,
               "re-queued maintenance read dispatches cleanly after TX ends");
     }
+
+    // Tier C1: Paced TX read pipelining (3 on LAN/Wi-Fi at 12 ms gap, 2 on WAN at 18 ms gap)
+    // plus immediate 0 ms Emergency 1C 00 00 unkey preemption with 3 TX meter reads in flight.
+    {
+        IcomCivScheduler scheduler;
+        scheduler.setTxActive(true);
+        scheduler.setMaxReadInFlight(3);
+        scheduler.setLinkMetrics(25, 4);  // LAN / local Wi-Fi (<= 50 ms)
+        check(scheduler.pipelinedReadGapMs(Priority::ActiveMeter)
+                  == IcomCivScheduler::kMinTxMeterPipelinedGapMs,
+              "active TX uses 12 ms pipelined meter gap on LAN/Wi-Fi (rtt <= 50 ms)");
+        check(scheduler.pipelinedReadGapMs(Priority::Control)
+                  == IcomCivScheduler::kMinPipelinedReadGapLanMs,
+              "non-meter reads keep standard 15 ms LAN pipelined gap");
+
+        scheduler.enqueue(read("meter.po", 0x15, 0x11, Priority::ActiveMeter), 1000);
+        scheduler.enqueue(read("meter.swr", 0x15, 0x12, Priority::ActiveMeter), 1000);
+        scheduler.enqueue(read("meter.alc", 0x15, 0x13, Priority::ActiveMeter), 1000);
+
+        const auto po = scheduler.takeNext(1000);
+        check(po && po->key == "meter.po", "TX Po dispatches at t=0");
+        check(scheduler.nextDispatchDelayMs(1000) == 12,
+              "nextDispatchDelayMs reports 12 ms TX meter gap on LAN/Wi-Fi");
+        check(!scheduler.takeNext(1011), "SWR holds until +12 ms");
+        const auto swr = scheduler.takeNext(1012);
+        check(swr && swr->key == "meter.swr", "TX SWR dispatches at +12 ms");
+        check(!scheduler.takeNext(1023), "ALC holds until +24 ms");
+        const auto alc = scheduler.takeNext(1024);
+        check(alc && alc->key == "meter.alc", "TX ALC dispatches at +24 ms");
+        check(scheduler.stats().inFlightCount == 3,
+              "all 3 TX triplet meter reads are concurrently in flight on LAN/Wi-Fi");
+
+        // Principle VI RF safety: Emergency unkey preempts immediately at 0 ms
+        // even when all 3 TX meter slots are in flight.
+        scheduler.enqueue(write("ptt", 0x1C, 0x00, 0, Priority::Emergency), 1024);
+        check(scheduler.nextDispatchDelayMs(1024) == -1,
+              "Emergency unkey needs no wait timer (ready immediately) with 3 TX meter reads in flight");
+        const auto unkey = scheduler.takeNext(1024);
+        check(unkey && unkey->key == "ptt" && unkey->priority == Priority::Emergency
+                  && scheduler.stats().inFlightCount == 1,
+              "Emergency unkey immediately displaces all 3 in-flight TX meter reads");
+        check(scheduler.observe(ok(), 1030) == IcomCivScheduler::Observation::Accepted,
+              "Emergency unkey ACK completes cleanly");
+
+        // WAN TX pipelining (rtt > 50 ms): 2 in flight at 18 ms spacing.
+        (void)scheduler.reset();
+        scheduler.setTxActive(true);
+        scheduler.setMaxReadInFlight(2);
+        scheduler.setLinkMetrics(80, 10);
+        check(scheduler.pipelinedReadGapMs(Priority::ActiveMeter)
+                  == IcomCivScheduler::kMinTxMeterPipelinedGapWanMs,
+              "active TX uses 18 ms pipelined meter gap on WAN (rtt > 50 ms)");
+        scheduler.enqueue(read("meter.po", 0x15, 0x11, Priority::ActiveMeter), 2000);
+        scheduler.enqueue(read("meter.swr", 0x15, 0x12, Priority::ActiveMeter), 2000);
+        scheduler.enqueue(read("meter.alc", 0x15, 0x13, Priority::ActiveMeter), 2000);
+        check(scheduler.takeNext(2000).has_value(), "WAN TX Po dispatches at t=0");
+        check(scheduler.nextDispatchDelayMs(2000) == 18,
+              "nextDispatchDelayMs reports 18 ms TX meter gap on WAN");
+        check(!scheduler.takeNext(2017), "WAN TX SWR holds until +18 ms");
+        check(scheduler.takeNext(2018).has_value(), "WAN TX SWR dispatches at +18 ms");
+        check(!scheduler.takeNext(2040), "WAN TX holds 3rd meter at maxReadInFlight=2");
+        check(scheduler.observe(reply(0x15, 0x11, 0), 2050)
+                  == IcomCivScheduler::Observation::Accepted,
+              "WAN Po reply frees a pipeline slot");
+        const auto wanAlc = scheduler.takeNext(2050);
+        check(wanAlc && wanAlc->key == "meter.alc",
+              "WAN TX ALC dispatches once a slot frees");
+    }
     if (g_failures == 0) {
         std::printf("icom_civ_scheduler_test: all checks passed\n");
         return 0;

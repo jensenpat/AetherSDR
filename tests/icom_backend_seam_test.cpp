@@ -348,6 +348,26 @@ struct IcomCivBackendTestAccess {
     {
         return b.m_meters.pollIntervalMs(id);
     }
+    static void flushTxTripletForTest(IcomCivBackend& b)
+    {
+        b.flushTxTripletBatch();
+    }
+    static bool txTripletFlushTimerActive(const IcomCivBackend& b)
+    {
+        return b.m_txTripletFlushTimer && b.m_txTripletFlushTimer->isActive();
+    }
+    static void publishMeterDefs(IcomCivBackend& b)
+    {
+        b.publishMeterDefs();
+    }
+    static int txAudioDrainMs(const IcomCivBackend& b)
+    {
+        return b.m_session ? b.m_session->txAudioDrainMs() : 0;
+    }
+    static bool sessionTxLowLatencyMode(const IcomCivBackend& b)
+    {
+        return b.m_session && b.m_session->txLowLatencyMode();
+    }
     static void noteUserMeterGuard(IcomCivBackend& b)
     {
         b.m_meters.noteUserCommand(b.nowMs());
@@ -3502,6 +3522,182 @@ void testTxMeterImmediateDispatchCompGateUnkeyZeroAndStalePtt()
     }
 }
 
+void testTierCTxPipeliningAtomicTripletAndLowLatencyMode()
+{
+    // 1. Paced TX read pipelining width: RX steady=1, TX LAN/Wi-Fi (<=50 ms)=3,
+    //    TX WAN (>50 ms)=2, and immediate drop to 1 when unkey is pending.
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-705");
+        check(Access::maxReadInFlight(backend) == 1,
+              "steady RX keeps maxReadInFlight == 1");
+
+        Access::setControlMetrics(backend, 25, 4);
+        Access::linkTick(backend);
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        check(Access::maxReadInFlight(backend) == 3,
+              "active TX with RTT <= 50 ms enables maxReadInFlight == 3");
+
+        Access::setControlMetrics(backend, 80, 10);
+        Access::linkTick(backend);
+        check(Access::maxReadInFlight(backend) == 2,
+              "active TX with RTT > 50 ms caps maxReadInFlight == 2");
+
+        backend.setKeying(false, authority.operation);
+        check(Access::maxReadInFlight(backend) == 1,
+              "client unkey drops maxReadInFlight back to 1 while unkey is pending");
+    }
+
+    // 2. Atomic {Po, SWR, ALC} triplet batch emission via receiveMetersReady,
+    //    55 ms fallback flush, duplicate-cycle flush, immediate non-triplet emission,
+    //    and unkey discard + TX:FWDPWR zeroing.
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-705");
+        Access::publishMeterDefs(backend);
+        backend.setMeterVisible(MeterId::Power, true);
+        backend.setMeterVisible(MeterId::Swr, true);
+        backend.setMeterVisible(MeterId::Alc, true);
+        backend.setMeterVisible(MeterId::Id, true);
+
+        MeterModel model;
+        QObject::connect(&backend, &IRadioBackend::meterDefined, &model,
+                         &MeterModel::defineMeter);
+        QObject::connect(&backend, &IRadioBackend::receiveMetersReady, &model,
+                         &MeterModel::updateReceivedValues);
+        Access::publishMeterDefs(backend);
+
+        QSignalSpy batchSpy(&backend, &IRadioBackend::receiveMetersReady);
+        QSignalSpy meterSpy(&backend, &IRadioBackend::meterUpdate);
+        QSignalSpy txMetersSpy(&model, &MeterModel::txMetersChanged);
+        QSignalSpy alcSpy(&model, &MeterModel::swAlcChanged);
+
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+
+        // Po arrives -> staged, timer armed, not emitted yet.
+        Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x01, 0x43}));  // 5 W
+        check(batchSpy.isEmpty() && Access::txTripletFlushTimerActive(backend),
+              "first TX triplet sample stages and arms 55 ms fallback timer");
+
+        // Non-triplet Id arrives mid-triplet -> emits immediately on meterUpdate.
+        Access::deliver(backend, frame(cmd::kMeter, meter::kId, {0x01, 0x21}));  // 2 A
+        check(meterSpy.count() == 1
+                  && meterSpy.last().at(0).toString() == QLatin1String("RAD:PACURRENT"),
+              "Id emits immediately without waiting for TX triplet");
+
+        // SWR arrives -> still staged waiting for ALC.
+        Access::deliver(backend, frame(cmd::kMeter, meter::kSwr, {0x00, 0x48}));  // 1.5:1
+        check(batchSpy.isEmpty(), "second TX triplet sample waits for ALC");
+
+        // ALC arrives -> emits ONE atomic ReceiveMeterBatch with Power, Swr, Alc.
+        Access::deliver(backend, frame(cmd::kMeter, meter::kAlc, {0x00, 0x60}));  // 50%
+        check(batchSpy.count() == 1 && !Access::txTripletFlushTimerActive(backend),
+              "completing {Po, SWR, ALC} emits one atomic batch and stops fallback timer");
+        if (batchSpy.count() == 1) {
+            const auto batch = qvariant_cast<ReceiveMeterBatch>(batchSpy.at(0).at(0));
+            check(batch.current() && batch.samples.size() == 3
+                      && batch.samples[0].id == static_cast<quint16>(MeterId::Power)
+                      && batch.samples[1].id == static_cast<quint16>(MeterId::Swr)
+                      && batch.samples[2].id == static_cast<quint16>(MeterId::Alc)
+                      && std::fabs(batch.samples[0].value - 5.0f) < 0.05f
+                      && std::fabs(batch.samples[1].value - 1.5f) < 0.05f
+                      && std::fabs(batch.samples[2].value - 50.0f) < 0.5f,
+                  "atomic batch carries Power, Swr, Alc in order with converted values");
+        }
+        check(txMetersSpy.count() == 1 && alcSpy.count() == 1
+                  && txMetersSpy.last().at(2).toBool(),
+              "MeterModel applies atomic TX triplet in one pass with valid SWR gating");
+
+        // 55 ms fallback timeout flushes partial {Po, SWR} when ALC drops.
+        batchSpy.clear();
+        Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x01, 0x43}));
+        Access::deliver(backend, frame(cmd::kMeter, meter::kSwr, {0x00, 0x48}));
+        check(batchSpy.isEmpty() && Access::txTripletFlushTimerActive(backend),
+              "partial triplet stays staged until fallback timer fires");
+        Access::flushTxTripletForTest(backend);
+        check(batchSpy.count() == 1 && !Access::txTripletFlushTimerActive(backend),
+              "55 ms fallback flush emits partial triplet");
+        if (batchSpy.count() == 1) {
+            const auto batch = qvariant_cast<ReceiveMeterBatch>(batchSpy.at(0).at(0));
+            check(batch.samples.size() == 2
+                      && batch.samples[0].id == static_cast<quint16>(MeterId::Power)
+                      && batch.samples[1].id == static_cast<quint16>(MeterId::Swr),
+                  "partial fallback batch contains arrived Po and SWR");
+        }
+
+        // Duplicate cycle arrival (Po arrives again before ALC) flushes previous batch first.
+        batchSpy.clear();
+        Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x01, 0x43}));
+        Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x00, 0x83}));
+        check(batchSpy.count() == 1 && Access::txTripletFlushTimerActive(backend),
+              "second Po flushes incomplete prior triplet and stages fresh Po");
+
+        // Client unkey discards staged non-zero TX triplet and emits TX:FWDPWR = 0.0.
+        batchSpy.clear();
+        meterSpy.clear();
+        backend.setKeying(false, authority.operation);
+        check(!Access::txTripletFlushTimerActive(backend) && batchSpy.isEmpty(),
+              "unkey cancels fallback timer and discards staged non-zero triplet");
+        bool zeroed = false;
+        for (const auto& call : meterSpy) {
+            if (call.at(0).toString() == QLatin1String("TX:FWDPWR")
+                && call.at(1).toDouble() == 0.0) {
+                zeroed = true;
+            }
+        }
+        check(zeroed, "unkey emits TX:FWDPWR = 0.0 after discarding staged triplet");
+        Access::flushTxTripletForTest(backend);
+        check(batchSpy.isEmpty(), "flushing after unkey emits no stale triplet");
+    }
+
+    // 3. B2 low-latency TX queue mode wiring (live voice vs DATA/TCI) + key-on flush.
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-705");
+
+        // Seed stale audio while keyed, then unkey & verify fresh key-on flushes.
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        const QByteArray block(480 * 2 * static_cast<int>(sizeof(qint16)), '\0');
+        backend.submitTxAudio(block, 24000, TxAudioSource::Microphone, authority.context);
+        check(Access::sessionTxLowLatencyMode(backend),
+              "live voice (Microphone + non-DATA) enables low-latency TX queue cap");
+
+        backend.submitTxAudio(block, 24000, TxAudioSource::ClientLeveled, authority.context);
+        check(!Access::sessionTxLowLatencyMode(backend),
+              "TCI/DAX ClientLeveled audio disables low-latency cap (keeps 250 ms buffer)");
+
+        backend.submitTxAudio(block, 24000, TxAudioSource::Microphone, authority.context);
+        check(Access::sessionTxLowLatencyMode(backend),
+              "returning to live Microphone re-enables low-latency TX queue cap");
+
+        // DATA mode disables low-latency mode even for Microphone source.
+        Access::deliver(backend, frame(cmd::kVfoMode, 0x00, {0x01, 0x01, 0x01}));
+        check(!Access::sessionTxLowLatencyMode(backend),
+              "DATA mode disables low-latency TX queue cap");
+
+        // Return to voice mode, unkey, inject pre-key audio directly into session,
+        // and verify fresh key-on flushes stale audio before live voice begins.
+        Access::deliver(backend, frame(cmd::kVfoMode, 0x00, {0x01, 0x00, 0x01}));
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x00}));
+        const int emptyDrainMs = Access::txAudioDrainMs(backend);
+        std::vector<float> stale(1920, 0.25f);
+        Access::session(backend)->sendAudio(stale, authority.context);
+        check(Access::txAudioDrainMs(backend) > emptyDrainMs,
+              "stale pre-key audio increases queued TX drain above empty baseline");
+        backend.setKeying(true, authority.operation);
+        check(Access::txAudioDrainMs(backend) == emptyDrainMs,
+              "fresh key-on flushes stale pre-key TX audio back to empty baseline");
+        check(Access::sessionTxLowLatencyMode(backend),
+              "fresh voice key-on enables low-latency TX queue mode");
+    }
+}
+
 int main(int argc, char** argv)
 {
     TestSettingsProfile profile(QStringLiteral("icom-backend-seam-test"));
@@ -3512,6 +3708,7 @@ int main(int argc, char** argv)
     AppSettings::instance().load();
     qRegisterMetaType<SliceDelta>("SliceDelta");
     qRegisterMetaType<MeterDef>("MeterDef");
+    qRegisterMetaType<ReceiveMeterBatch>("ReceiveMeterBatch");
 
     testDisconnectRetiresSession();
     testStaleGenerationDropped();
@@ -3573,6 +3770,7 @@ int main(int argc, char** argv)
     testStage2bSchedulerPttAndTransceive();
     testStage2bControlsRepeatersAndMeters();
     testTxMeterImmediateDispatchCompGateUnkeyZeroAndStalePtt();
+    testTierCTxPipeliningAtomicTripletAndLowLatencyMode();
 
     if (g_failures == 0) {
         std::printf("icom_backend_seam_test: all checks passed\n");

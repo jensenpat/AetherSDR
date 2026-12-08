@@ -29,6 +29,16 @@ int IcomCivScheduler::pipelinedReadGapMs() const noexcept
         : kMinPipelinedReadGapLanMs;
 }
 
+int IcomCivScheduler::pipelinedReadGapMs(Priority priority) const noexcept
+{
+    if (m_txActive && priority == Priority::ActiveMeter) {
+        return m_lastRttMs > kTxPipelineWanRttThresholdMs
+            ? kMinTxMeterPipelinedGapWanMs
+            : kMinTxMeterPipelinedGapMs;
+    }
+    return pipelinedReadGapMs();
+}
+
 std::int64_t IcomCivScheduler::nextDispatchDelayMs(std::int64_t nowMs) const noexcept
 {
     if (m_queue.empty()) {
@@ -74,7 +84,8 @@ std::int64_t IcomCivScheduler::nextDispatchDelayMs(std::int64_t nowMs) const noe
                 }
                 if (!m_inFlight.empty()) {
                     if (m_lastDispatchMs > 0) {
-                        wait = std::max(wait, m_lastDispatchMs + pipelinedReadGapMs() - nowMs);
+                        wait = std::max(wait,
+                            m_lastDispatchMs + pipelinedReadGapMs(queued.request.priority) - nowMs);
                     }
                 } else if (!slotClearByReply && m_lastDispatchMs > 0) {
                     wait = std::max(wait, m_lastDispatchMs + kSlotMs - nowMs);
@@ -456,7 +467,8 @@ std::optional<IcomCivScheduler::Dispatch> IcomCivScheduler::takeNext(std::int64_
             if (pipeliningRead) {
                 // Pace pipelined reads so half-duplex radio CI-V buses do not
                 // drop frames on 0 ms back-to-back bursts.
-                if (m_lastDispatchMs > 0 && nowMs - m_lastDispatchMs < pipelinedReadGapMs()) {
+                if (m_lastDispatchMs > 0
+                    && nowMs - m_lastDispatchMs < pipelinedReadGapMs(it->request.priority)) {
                     continue;
                 }
             } else if (!slotClearByReply
