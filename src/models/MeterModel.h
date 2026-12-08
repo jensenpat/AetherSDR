@@ -528,6 +528,8 @@ private:
     qint64 m_lastTxMeterUpdateMs{0};
     qint64 m_lastFwdPowerUpdateMs{0};
     std::int64_t m_lastFwdPowerReceiptNs{0};
+    bool m_fwdPowerFastCadence{false};
+    int m_fwdPowerSlowStreak{0};
     qint64 m_lastReflectedPowerUpdateMs{0};
     qint64 m_lastSwrUpdateMs{0};
     float m_micPeak{-50.0f};

@@ -1294,89 +1294,71 @@ void testForwardPowerDtSmoothingMatchesWallClockAtIcomCadences()
 
     const qint64 baseNs = receiveMonotonicNs() - 5'000'000'000LL;
     const qint64 baseMs = QDateTime::currentMSecsSinceEpoch() - 5000;
-    const double kExpectedDecayTauSec = -0.050 / std::log(1.0 - 0.15);
 
-    // Compute Flex 300 ms reference decay (6 steps of 50 ms: 100 W -> 10 W).
-    MeterModel flexRef;
-    flexRef.defineMeter(txMeter(8, "FWDPWR", "Watts"));
-    feedReceivedMeter(flexRef, 8, 100.0f, baseNs, baseMs, lease);
-    for (int i = 1; i <= 6; ++i) {
-        feedReceivedMeter(flexRef, 8, 10.0f,
-                          baseNs + i * 50'000'000LL, baseMs + i * 50, lease);
-    }
-    const float flexDecayAt300Ms = flexRef.fwdPower();
-
-    // --- Icom fast LAN cadence (dt = 100 ms) ---
+    // --- Icom fast LAN cadence (dt = 100 ms >= 80 ms): bypasses model double-smoothing ---
     {
         constexpr qint64 kDtNs = 100'000'000LL;
 
-        // Direct 0 -> 100 W step after silent TX poll reaches >=94% immediately.
+        // Direct 0 -> 100 W step passes immediately.
         MeterModel stepModel;
         stepModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
         feedReceivedMeter(stepModel, 8, 0.0f, baseNs, baseMs, lease);
         feedReceivedMeter(stepModel, 8, 100.0f, baseNs + kDtNs, baseMs + 100, lease);
-        report("Icom 100 ms cadence 0->100 W step reaches >=94% within 200 ms",
-               stepModel.fwdPower() >= 94.0f);
+        report("Icom 100 ms cadence 0->100 W step passes watts directly",
+               std::fabs(stepModel.fwdPower() - 100.0f) < 1e-5f);
 
-        // Ramp / mid-TX step (5 W -> 100 W) exercising dt-scaled IIR attack.
-        MeterModel attackModel;
-        attackModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
-        feedReceivedMeter(attackModel, 8, 5.0f, baseNs, baseMs, lease);
-        feedReceivedMeter(attackModel, 8, 100.0f, baseNs + kDtNs, baseMs + 100, lease);
-        const double alpha100 = (attackModel.fwdPower() - 5.0) / (100.0 - 5.0);
-        feedReceivedMeter(attackModel, 8, 100.0f, baseNs + 2 * kDtNs, baseMs + 200, lease);
-        report("Icom 100 ms attack alpha is 0.75 and 5->100 W reaches >=94 W by 200 ms",
-               std::fabs(alpha100 - 0.75) < 1e-6 && attackModel.fwdPower() >= 94.0f);
-
-        // Decay (100 W -> 10 W) over 300 ms matches Flex's 300 ms wall-clock decay.
-        MeterModel decayModel;
-        decayModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
-        feedReceivedMeter(decayModel, 8, 100.0f, baseNs, baseMs, lease);
-        for (int i = 1; i <= 3; ++i) {
-            feedReceivedMeter(decayModel, 8, 10.0f,
-                              baseNs + i * kDtNs, baseMs + i * 100, lease);
-        }
-        const double observedTau =
-            -0.300 / std::log((decayModel.fwdPower() - 10.0) / 90.0);
-        report("Icom 100 ms decay matches Flex ~308 ms wall-clock time constant",
-               std::fabs(decayModel.fwdPower() - flexDecayAt300Ms) < 1e-3f
-                   && std::fabs(observedTau - kExpectedDecayTauSec) < 1e-4);
+        // Rising mid-TX step (5 W -> 100 W) and partial-step fall (100 W -> 10 W)
+        // pass directly without redundant model smoothing lag.
+        MeterModel directModel;
+        directModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(directModel, 8, 5.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(directModel, 8, 100.0f, baseNs + kDtNs, baseMs + 100, lease);
+        const float afterRise = directModel.fwdPower();
+        feedReceivedMeter(directModel, 8, 10.0f, baseNs + 2 * kDtNs, baseMs + 200, lease);
+        const float afterFall = directModel.fwdPower();
+        report("Icom 100 ms cadence bypasses double-smoothing on rising and partial falling steps",
+               std::fabs(afterRise - 100.0f) < 1e-5f
+                   && std::fabs(afterFall - 10.0f) < 1e-5f);
     }
 
-    // --- Icom standard cadence (dt = 214 ms) ---
+    // --- Icom standard/WAN cadence (dt = 214 ms >= 80 ms): direct pass-through ---
     {
         constexpr qint64 kDtNs = 214'000'000LL;
 
-        // Direct 0 -> 100 W step after silent TX poll reaches >=94% immediately.
-        MeterModel stepModel;
-        stepModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
-        feedReceivedMeter(stepModel, 8, 0.0f, baseNs, baseMs, lease);
-        feedReceivedMeter(stepModel, 8, 100.0f, baseNs + kDtNs, baseMs + 214, lease);
-        report("Icom 214 ms cadence 0->100 W step reaches >=94% within 250 ms",
-               stepModel.fwdPower() >= 94.0f);
-
-        // Ramp / mid-TX step (1 W -> 100 W) exercising dt-scaled IIR attack in 1 poll.
-        MeterModel attackModel;
-        attackModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
-        feedReceivedMeter(attackModel, 8, 1.0f, baseNs, baseMs, lease);
-        feedReceivedMeter(attackModel, 8, 100.0f, baseNs + kDtNs, baseMs + 214, lease);
-        report("Icom 214 ms cadence 1->100 W step reaches >=94 W in one 214 ms sample",
-               attackModel.fwdPower() >= 94.0f);
-
-        // Decay (100 W -> 10 W) preserves ~308 ms wall-clock time constant.
-        MeterModel decayModel;
-        decayModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
-        feedReceivedMeter(decayModel, 8, 100.0f, baseNs, baseMs, lease);
-        feedReceivedMeter(decayModel, 8, 10.0f, baseNs + kDtNs, baseMs + 214, lease);
-        const double tau1 = -0.214 / std::log((decayModel.fwdPower() - 10.0) / 90.0);
-        feedReceivedMeter(decayModel, 8, 10.0f, baseNs + 2 * kDtNs, baseMs + 428, lease);
-        const double tau2 = -0.428 / std::log((decayModel.fwdPower() - 10.0) / 90.0);
-        report("Icom 214 ms decay preserves ~308 ms wall-clock time constant",
-               std::fabs(tau1 - kExpectedDecayTauSec) < 1e-4
-                   && std::fabs(tau2 - kExpectedDecayTauSec) < 1e-4);
+        MeterModel model;
+        model.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        feedReceivedMeter(model, 8, 1.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(model, 8, 100.0f, baseNs + kDtNs, baseMs + 214, lease);
+        const float afterRise = model.fwdPower();
+        feedReceivedMeter(model, 8, 25.0f, baseNs + 2 * kDtNs, baseMs + 428, lease);
+        const float afterFall = model.fwdPower();
+        report("Icom 214 ms cadence bypasses double-smoothing on rising and partial falling steps",
+               std::fabs(afterRise - 100.0f) < 1e-5f
+                   && std::fabs(afterFall - 25.0f) < 1e-5f);
     }
 
-    // Reset on unkey (zero) and clear(): receipt timestamp does not leak across overs.
+    // --- Flex 20 Hz stream resilience against a single jitter spike (dt = 100 ms) ---
+    {
+        MeterModel flexJitter;
+        flexJitter.defineMeter(txMeter(8, "FWDPWR", "Watts"));
+        // Establish 50 ms fast cadence first.
+        feedReceivedMeter(flexJitter, 8, 20.0f, baseNs, baseMs, lease);
+        feedReceivedMeter(flexJitter, 8, 100.0f, baseNs + 50'000'000LL, baseMs + 50, lease);
+        const float after50 = flexJitter.fwdPower(); // 60.0 W
+        // Single 100 ms jitter gap during decay stays on the smooth Flex wall-clock IIR.
+        feedReceivedMeter(flexJitter, 8, 10.0f, baseNs + 150'000'000LL, baseMs + 150, lease);
+        const double expectedSmooth =
+            10.0 + (60.0 - 10.0) * std::exp(-0.100 / (-0.050 / std::log(1.0 - 0.15)));
+        report("single 100 ms jitter spike on established 20 Hz Flex stream stays smoothed",
+               std::fabs(after50 - 60.0f) < 1e-5f
+                   && std::fabs(flexJitter.fwdPower() - expectedSmooth) < 1e-3);
+        // Sustained slow cadence (2nd consecutive >= 80 ms sample) switches cleanly to direct.
+        feedReceivedMeter(flexJitter, 8, 80.0f, baseNs + 250'000'000LL, baseMs + 250, lease);
+        report("sustained slow cadence switches cleanly to direct pass-through",
+               std::fabs(flexJitter.fwdPower() - 80.0f) < 1e-5f);
+    }
+
+    // Reset on unkey (zero) and clear(): receipt clock & cadence state do not leak across overs.
     {
         MeterModel resetModel;
         resetModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
@@ -1429,7 +1411,7 @@ void testForwardPowerZeroTimestampPreservesLegacySmoothing()
                && nearlyEqual(model.fwdPower(), 0.0f));
 
     // Equal monotonic timestamps also fall back cleanly to legacy alpha, and
-    // extreme gaps clamp safely to 2.0 s without NaN/inf.
+    // extreme gaps on an established fast stream clamp safely to 2.0 s without NaN/inf.
     MeterModel edgeModel;
     edgeModel.defineMeter(txMeter(8, "FWDPWR", "Watts"));
     const qint64 t0 = receiveMonotonicNs() - 15'000'000'000LL;
@@ -1437,8 +1419,10 @@ void testForwardPowerZeroTimestampPreservesLegacySmoothing()
     edgeModel.updateValuesWithReceiptForTest({8}, {100.0f}, {t0, utcMs - 15000});
     const double equalTsAlpha = (edgeModel.fwdPower() - 20.0) / 80.0;
 
+    // Establish fast cadence (50 ms) then hit a single 10 s gap -> clamps to 2.0 s.
+    edgeModel.updateValuesWithReceiptForTest({8}, {60.0f}, {t0 + 50'000'000LL, utcMs - 14950});
     edgeModel.updateValuesWithReceiptForTest({8}, {10.0f},
-                                             {t0 + 10'000'000'000LL, utcMs - 5000});
+                                             {t0 + 10'050'000'000LL, utcMs - 4950});
     const double expectedClampedDecay =
         10.0 + (60.0 - 10.0) * std::exp(-2.0 / (-0.050 / std::log(1.0 - 0.15)));
     report("equal timestamps fall back to legacy alpha and huge dt clamps to 2.0 s",

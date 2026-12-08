@@ -144,6 +144,7 @@ private:
     static constexpr std::size_t kMeterCount = 9;
     std::array<State, kMeterCount> m_state{};
     bool m_transmitting = false;
+    int m_lastPowerRaw = 0;
     int m_linkRttMs = -1;
     std::int64_t m_quietUntilMs = 0;
 };

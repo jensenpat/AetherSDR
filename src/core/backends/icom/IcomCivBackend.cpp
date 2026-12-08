@@ -29,6 +29,7 @@
 #include "core/DtcsCodes.h"
 #include "core/aprs/AprsPacket.h"
 #include "core/Resampler.h"
+#include "core/TxVoiceProcessor.h"
 #include "core/tnc/Ax25AudioCapture.h"
 
 namespace AetherSDR::icom {
@@ -60,6 +61,13 @@ Q_LOGGING_CATEGORY(lcIcomTx, "aether.icom.tx")
 Q_LOGGING_CATEGORY(lcIcomCiv, "aether.icom.civ")
 
 constexpr int kMeterTickMs = 10;
+constexpr std::array<std::uint8_t, 5> kTxOnlyMeterSubs{{
+    meter::kPower,
+    meter::kSwr,
+    meter::kAlc,
+    meter::kComp,
+    meter::kId,
+}};
 constexpr int kLinkTickMs = 1000;
 constexpr double kPanDragDeadZoneFraction = 0.01;
 constexpr int kScopeEdgeHoldMs = 1000;
@@ -1729,7 +1737,8 @@ void IcomCivBackend::onSessionConnected(const QString& deviceName)
     publishIdentity();
 
     m_rxResampler = std::make_unique<Resampler>(
-        static_cast<double>(m_audioRateHz), static_cast<double>(kEngineAudioRateHz), 4096);
+        static_cast<double>(m_audioRateHz), static_cast<double>(kEngineAudioRateHz),
+        4096, TxVoiceProcessor::kVoiceSrcTransitionBandPercent);
 
     m_civDetectTimer = new QTimer(this);
     const std::uint64_t generation = m_sessionGeneration;
@@ -4220,6 +4229,12 @@ void IcomCivBackend::onCivFrame(const CivFrame& incoming,
                              observation != IcomCivScheduler::Observation::Stale);
             }
             refreshAntennaReplayPermits(frameAtMs);
+            if (!keyed) {
+                const std::uint8_t addr = m_session ? m_session->civAddress() : 0xA4;
+                for (const std::uint8_t txSub : kTxOnlyMeterSubs) {
+                    m_civScheduler.cancelQueued(semanticKey(cmdReadMeter(addr, txSub)));
+                }
+            }
             if (keyed == m_keyed && !republishContradiction) {
                 if (acceptedReadback) {
                     emit keyingStateConfirmed(keyed);
@@ -4432,7 +4447,8 @@ void IcomCivBackend::submitTxAudio(const QByteArray& int16Stereo, int sampleRate
             m_txResamplerFromHz = sampleRateHz;
             m_txResampler = std::make_unique<Resampler>(
                 static_cast<double>(sampleRateHz),
-                static_cast<double>(m_audioRateHz), 4096);
+                static_cast<double>(m_audioRateHz), 4096,
+                TxVoiceProcessor::kVoiceSrcTransitionBandPercent);
         }
         const QByteArray out =
             m_txResampler->process(mono.data(), static_cast<int>(mono.size()));
@@ -6685,6 +6701,10 @@ void IcomCivBackend::applyKeying(bool key, const std::optional<TxCoordinator::Co
     sendUserCommand(cmdSetPtt(m_session ? m_session->civAddress() : 0xA4, key),
                     command);
     if (!key) {
+        const std::uint8_t addr = m_session ? m_session->civAddress() : 0xA4;
+        for (const std::uint8_t txSub : kTxOnlyMeterSubs) {
+            m_civScheduler.cancelQueued(semanticKey(cmdReadMeter(addr, txSub)));
+        }
         clearForwardPower();
     }
     if (!key && m_session) {
@@ -8245,21 +8265,25 @@ void IcomCivBackend::onMeterTick()
         && meterProfile.hasCompositeSquelch
         && (m_squelchOn || shouldUseCompositeSquelch());
     m_meters.setVisible(MeterId::CompositeSquelch, wantSquelchPoll);
-    for (MeterId id : m_meters.due(now)) {
-        const auto& dual = meterProfile.dualReceiver;
-        if (id == MeterId::Overflow && dual && !dual->adcOverflowRead) { continue; }
-        const MeterSpec* spec = meterSpecFor(id);
-        if (!spec)
-            continue;
-        std::vector<std::uint8_t> frame;
-        if (id == MeterId::CompositeSquelch) {
-            frame = shouldUseCompositeSquelch()
-                ? cmdReadCompositeSquelch(m_session->civAddress())
-                : cmdReadMeter(m_session->civAddress(), meter::kSquelchStatus);
-        } else {
-            frame = cmdReadMeter(m_session->civAddress(), spec->sub);
+    const bool unkeyPending = m_pendingPttIntent && !*m_pendingPttIntent
+        && now < m_pendingPttUntilMs;
+    if (!unkeyPending) {
+        for (MeterId id : m_meters.due(now)) {
+            const auto& dual = meterProfile.dualReceiver;
+            if (id == MeterId::Overflow && dual && !dual->adcOverflowRead) { continue; }
+            const MeterSpec* spec = meterSpecFor(id);
+            if (!spec)
+                continue;
+            std::vector<std::uint8_t> frame;
+            if (id == MeterId::CompositeSquelch) {
+                frame = shouldUseCompositeSquelch()
+                    ? cmdReadCompositeSquelch(m_session->civAddress())
+                    : cmdReadMeter(m_session->civAddress(), meter::kSquelchStatus);
+            } else {
+                frame = cmdReadMeter(m_session->civAddress(), spec->sub);
+            }
+            queueRead(frame, semanticKey(frame), IcomCivScheduler::Priority::ActiveMeter);
         }
-        queueRead(frame, semanticKey(frame), IcomCivScheduler::Priority::ActiveMeter);
     }
     pumpCiv(now);
 }

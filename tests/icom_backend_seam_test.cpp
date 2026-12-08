@@ -11,6 +11,7 @@
 #include "TxTestAuthority.h"
 #include "TestSettingsProfile.h"
 #include "core/AppSettings.h"
+#include "core/Resampler.h"
 
 #include <QCoreApplication>
 #include <QEvent>
@@ -313,6 +314,19 @@ struct IcomCivBackendTestAccess {
     {
         b.m_controlPollPhase = phase;
     }
+    static int rxResamplerGroupDelayFrames(const IcomCivBackend& b)
+    {
+        return b.m_rxResampler ? b.m_rxResampler->groupDelayInputFrames() : -1;
+    }
+    static int txResamplerGroupDelayFrames(const IcomCivBackend& b)
+    {
+        return b.m_txResampler ? b.m_txResampler->groupDelayInputFrames() : -1;
+    }
+    static void queueTxMeterRead(IcomCivBackend& b, std::uint8_t sub)
+    {
+        const auto frame = cmdReadMeter(b.m_session->civAddress(), sub);
+        b.queueRead(frame, b.semanticKey(frame), IcomCivScheduler::Priority::ActiveMeter);
+    }
     static void setSessionThreadTest(IcomCivBackend& b, bool keyed)
     {
         b.m_keyed = keyed;
@@ -474,7 +488,8 @@ void testStaleGenerationDropped()
           "the same frames on the current generation do publish");
 }
 
-// An isolated keyed SWR minimum is held at the backend seam.
+// An isolated keyed SWR minimum is held only while active RF power is present;
+// zero-power pauses and ALC minimums publish immediately at the backend seam.
 void testSwrMinimumHold()
 {
     IcomCivBackend backend;
@@ -483,15 +498,27 @@ void testSwrMinimumHold()
     Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
 
     QSignalSpy meterSpy(&backend, &IRadioBackend::meterUpdate);
+    Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x01, 0x43}));
     CivFrame swr = frame(cmd::kMeter, meter::kSwr, {0x00, 0x80});
     Access::deliver(backend, swr);
-    check(meterSpy.count() == 1, "a keyed IC-705 SWR reading publishes");
+    check(meterSpy.count() == 2, "keyed IC-705 Po and SWR readings publish");
     swr.data = {0x00, 0x00};
     Access::deliver(backend, swr);
-    check(meterSpy.count() == 1, "an isolated keyed IC-705 SWR minimum is held");
+    check(meterSpy.count() == 2, "an isolated keyed IC-705 SWR minimum is held while Po > 0");
     swr.data = {0x00, 0x82};
     Access::deliver(backend, swr);
-    check(meterSpy.count() == 2, "the next real SWR reading publishes");
+    check(meterSpy.count() == 3, "the next real SWR reading publishes");
+
+    // ALC zero publishes immediately even while Po > 0.
+    Access::deliver(backend, frame(cmd::kMeter, meter::kAlc, {0x00, 0x60}));
+    Access::deliver(backend, frame(cmd::kMeter, meter::kAlc, {0x00, 0x00}));
+    check(meterSpy.count() == 5, "keyed IC-705 ALC zero publishes immediately without hold");
+
+    // On an SSB pause (Po == 0), SWR zero drops immediately in lockstep with Po.
+    Access::deliver(backend, frame(cmd::kMeter, meter::kPower, {0x00, 0x00}));
+    swr.data = {0x00, 0x00};
+    Access::deliver(backend, swr);
+    check(meterSpy.count() == 7, "keyed IC-705 SWR zero publishes immediately when Po == 0");
 }
 
 // Both polled and unsolicited frequency replies drive the effective ladder.
@@ -3375,6 +3402,103 @@ void testTxMeterImmediateDispatchCompGateUnkeyZeroAndStalePtt()
 
         qInstallMessageHandler(g_schedulerPrevious);
         g_schedulerPrevious = nullptr;
+    }
+
+    // 5. Tier A2: Queued TX-only meter polls (15 11/12/13/14/16) are cancelled
+    //    on BOTH client unkey (applyKeying(false)) and radio-reported 1C 00 00,
+    //    and onMeterTick() does not re-queue TX meters while unkey is pending.
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-705");
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+        Access::forget(backend);
+
+        // Hold one non-meter read in flight so queued TX meters sit in m_queue.
+        Access::queuePttRead(backend);
+        for (const std::uint8_t sub : {meter::kPower, meter::kSwr, meter::kAlc,
+                                       meter::kComp, meter::kId}) {
+            Access::queueTxMeterRead(backend, sub);
+        }
+        const auto hasQueuedTxMeter = [](const IcomCivBackend& b) {
+            const auto queued = Access::queuedRequests(b);
+            return std::any_of(queued.begin(), queued.end(), [](const IcomCivScheduler::Request& r) {
+                return r.replyCmd == cmd::kMeter && r.replyHasSub
+                    && (r.replySub == meter::kPower || r.replySub == meter::kSwr
+                        || r.replySub == meter::kAlc || r.replySub == meter::kComp
+                        || r.replySub == meter::kId);
+            });
+        };
+        check(hasQueuedTxMeter(backend), "queued TX meter reads exist before client unkey");
+
+        backend.setKeying(false, authority.operation);
+        check(!hasQueuedTxMeter(backend),
+              "client unkey cancels all queued TX-only meter reads (15 11/12/13/14/16)");
+
+        // Meter tick while unkey confirmation is still pending must not re-queue TX meters.
+        Access::meterTick(backend);
+        check(!hasQueuedTxMeter(backend),
+              "onMeterTick does not re-queue TX-only meter reads while unkey is pending");
+
+        // Confirm unkey and verify zero TX meter polls leak out on wire.
+        Access::forgetSent(backend);
+        Access::deliver(backend, frame(kCivOk, {}, {}));
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x00}));
+        Access::pumpConfirmation(backend);
+        const bool leakedTxMeter = any(Access::issued(backend), [](const CivFrame& f) {
+            return f.cmd == cmd::kMeter && f.hasSub
+                && (f.sub == meter::kPower || f.sub == meter::kSwr || f.sub == meter::kAlc
+                    || f.sub == meter::kComp || f.sub == meter::kId);
+        });
+        check(!leakedTxMeter, "zero TX-only meter polls leak out after client unkey");
+
+        // Radio-reported 1C 00 00 unkey also cancels queued TX-only meter reads.
+        {
+            IcomCivBackend radioUnkeyBackend;
+            Access::prepare(radioUnkeyBackend, "IC-705");
+            Access::deliver(radioUnkeyBackend, frame(cmd::kControl, control::kPtt, {0x01}));
+            Access::forget(radioUnkeyBackend);
+            Access::queuePttRead(radioUnkeyBackend);
+            for (const std::uint8_t sub : {meter::kPower, meter::kSwr, meter::kAlc,
+                                           meter::kComp, meter::kId}) {
+                Access::queueTxMeterRead(radioUnkeyBackend, sub);
+            }
+            check(hasQueuedTxMeter(radioUnkeyBackend),
+                  "queued TX meter reads exist before radio unkey");
+            Access::forgetSent(radioUnkeyBackend);
+            Access::deliver(radioUnkeyBackend, frame(cmd::kControl, control::kPtt, {0x00}));
+            const bool leakedOnRadioUnkey = any(Access::issued(radioUnkeyBackend), [](const CivFrame& f) {
+                return f.cmd == cmd::kMeter && f.hasSub
+                    && (f.sub == meter::kPower || f.sub == meter::kSwr || f.sub == meter::kAlc
+                        || f.sub == meter::kComp || f.sub == meter::kId);
+            });
+            check(!hasQueuedTxMeter(radioUnkeyBackend) && !leakedOnRadioUnkey,
+                  "radio-reported 1C 00 00 unkey cancels all queued TX-only meter reads with zero leaks");
+        }
+    }
+
+    // 6. Tier A1: Both RX (48->24 kHz) and TX (24->48 kHz) voice resamplers use
+    //    the 12% voice transition band (~8.21 ms group delay, not 70.58 ms).
+    {
+        TxTestAuthority authority;
+        IcomCivBackend backend;
+        backend.setTransmitContext(authority.context);
+        Access::prepare(backend, "IC-705");
+        Access::sessionConnected(backend);
+        Access::forgetIdentity(backend);
+        Access::deliver(backend, frame(cmd::kReadId, 0, {0xA4}));
+        Access::deliver(backend, frame(cmd::kControl, control::kPtt, {0x01}));
+
+        const int rxDelayFrames = Access::rxResamplerGroupDelayFrames(backend);
+        check(rxDelayFrames > 0 && rxDelayFrames <= 420,
+              "RX 48->24 kHz resampler uses 12% voice transition band (~394 frames / 8.21 ms)");
+
+        const QByteArray pcm24k(480 * 2 * static_cast<int>(sizeof(qint16)), '\0');
+        backend.submitTxAudio(pcm24k, 24000, TxAudioSource::Microphone, authority.context);
+        const int txDelayFrames = Access::txResamplerGroupDelayFrames(backend);
+        check(txDelayFrames > 0 && txDelayFrames <= 220,
+              "TX 24->48 kHz resampler uses 12% voice transition band (~197 frames / 8.21 ms)");
     }
 }
 

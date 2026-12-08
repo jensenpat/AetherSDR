@@ -327,6 +327,8 @@ void MeterPoller::setTransmitting(bool tx) noexcept
     m_transmitting = tx;
     if (tx) {
         clearUserGuard();
+    } else {
+        m_lastPowerRaw = 0;
     }
     resetMinimumHolds();
     const MeterWhen activated = tx ? MeterWhen::TxOnly : MeterWhen::RxOnly;
@@ -356,8 +358,13 @@ int MeterPoller::pollIntervalMs(MeterId id) const noexcept
 bool MeterPoller::shouldPublish(MeterId id, int raw, std::int64_t nowMs,
                                 bool holdIsolatedMinimums)
 {
+    if (id == MeterId::Power) {
+        m_lastPowerRaw = m_transmitting ? std::max(0, raw) : 0;
+    }
     State& state = stateFor(id);
-    const bool minimumHoldMeter = id == MeterId::Swr || id == MeterId::Alc;
+    // Only hold isolated SWR zeros while active RF power is present; ALC and
+    // zero-power SSB pauses publish immediately so gauges stay in lockstep.
+    const bool minimumHoldMeter = id == MeterId::Swr;
     if (!holdIsolatedMinimums || !m_transmitting || !minimumHoldMeter) {
         state.hasNonMinimumReading = false;
         state.minimumCandidateSinceMs = -1;
@@ -370,7 +377,9 @@ bool MeterPoller::shouldPublish(MeterId id, int raw, std::int64_t nowMs,
         return true;
     }
 
-    if (!state.hasNonMinimumReading) {
+    if (m_lastPowerRaw <= 0 || !state.hasNonMinimumReading) {
+        state.hasNonMinimumReading = false;
+        state.minimumCandidateSinceMs = -1;
         return true;
     }
 
@@ -451,12 +460,14 @@ void MeterPoller::reset() noexcept
         s = State{};
     }
     m_transmitting = false;
+    m_lastPowerRaw = 0;
     m_linkRttMs = -1;
     m_quietUntilMs = 0;
 }
 
 void MeterPoller::resetMinimumHolds() noexcept
 {
+    m_lastPowerRaw = 0;
     for (State& state : m_state) {
         state.hasNonMinimumReading = false;
         state.minimumCandidateSinceMs = -1;

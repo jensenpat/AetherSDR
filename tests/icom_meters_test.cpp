@@ -346,40 +346,79 @@ static void testPolledTxMeterMinimumHold()
     check(p.shouldPublish(MeterId::Alc, 0, 1000, true),
           "the first keyed ALC minimum is published when there is nothing to hold");
 
-    check(p.shouldPublish(MeterId::Swr, 80, 1200, true),
+    // Without active forward power (Po == 0), SWR zero must drop immediately
+    // rather than holding across SSB silence.
+    check(p.shouldPublish(MeterId::Swr, 80, 1100, true),
           "a real SWR sample is published immediately");
+    check(p.shouldPublish(MeterId::Swr, 0, 1150, true),
+          "SWR minimum publishes immediately when no RF power has been seen");
+
+    // With active RF carrier (Po > 0), an isolated SWR zero glitch is held for
+    // kMinimumConfirmationMs so steady-carrier SWR does not flicker.
+    check(p.shouldPublish(MeterId::Power, 143, 1180, true),
+          "active RF power reading publishes immediately");
+    check(p.shouldPublish(MeterId::Swr, 80, 1200, true),
+          "a real SWR sample during active carrier is published immediately");
     check(!p.shouldPublish(MeterId::Swr, 0, 1300, true),
-          "an isolated SWR minimum between samples is held");
+          "an isolated SWR minimum during active carrier is held");
+    check(!p.shouldPublish(MeterId::Swr, 0,
+                           1300 + MeterPoller::kMinimumConfirmationMs - 1, true),
+          "SWR minimum remains held for the full confirmation window while Po > 0");
     check(p.shouldPublish(MeterId::Swr, 82, 1350, true),
           "the next real SWR sample replaces the held placeholder immediately");
+    check(!p.shouldPublish(MeterId::Swr, 0, 1400, true),
+          "another isolated SWR minimum starts a fresh hold while Po > 0");
+    check(p.shouldPublish(MeterId::Swr, 0,
+                          1400 + MeterPoller::kMinimumConfirmationMs, true),
+          "a sustained SWR minimum becomes authoritative after kMinimumConfirmationMs");
 
-    check(p.shouldPublish(MeterId::Alc, 60, 1400, true),
+    // On an SSB pause (Po drops to 0), SWR drops immediately in lockstep with Po
+    // instead of remaining frozen for 200 ms.
+    check(p.shouldPublish(MeterId::Swr, 80, 1700, true),
+          "SWR rises again during active speech");
+    check(!p.shouldPublish(MeterId::Swr, 0, 1750, true),
+          "SWR zero is held while Po is still nonzero");
+    check(p.shouldPublish(MeterId::Power, 0, 1780, true),
+          "Po zero on SSB pause publishes immediately");
+    check(p.shouldPublish(MeterId::Swr, 0, 1800, true),
+          "SWR zero drops immediately once Po is zero, breaking any prior hold");
+
+    // ALC is never held on zero — even while Po > 0 — so ALC tracks real radio
+    // ALC immediately on SSB pauses without a 200-400 ms freeze.
+    check(p.shouldPublish(MeterId::Power, 143, 1850, true),
+          "active RF power resumes");
+    check(p.shouldPublish(MeterId::Alc, 60, 1900, true),
           "a real ALC sample is published immediately");
-    check(!p.shouldPublish(MeterId::Alc, 0, 1500, true),
-          "an isolated ALC minimum between samples is held");
-    check(!p.shouldPublish(MeterId::Alc, 0,
-                           1500 + MeterPoller::kMinimumConfirmationMs - 1, true),
-          "a minimum remains held for the complete confirmation interval");
-    check(p.shouldPublish(MeterId::Alc, 0,
-                          1500 + MeterPoller::kMinimumConfirmationMs, true),
-          "a sustained ALC minimum becomes authoritative");
+    check(p.shouldPublish(MeterId::Alc, 0, 1950, true),
+          "ALC minimum publishes immediately and is never held by holdIsolatedTxMinimums");
 
     // The policy is deliberately not a family-wide meter smoother. Other
     // readings, including forward power, keep their existing publication.
     check(p.shouldPublish(MeterId::Power, 0, 2000, true),
           "the minimum hold does not alter other Icom meters");
 
-    check(p.shouldPublish(MeterId::Swr, 80, 2050, false)
+    check(p.shouldPublish(MeterId::Power, 143, 2020, false)
+              && p.shouldPublish(MeterId::Swr, 80, 2050, false)
               && p.shouldPublish(MeterId::Swr, 0, 2100, false),
           "a model without the meter-profile facet keeps every SWR sample");
 
+    (void)p.shouldPublish(MeterId::Power, 143, 2180, true);
     (void)p.shouldPublish(MeterId::Swr, 48, 2200, true);
     check(!p.shouldPublish(MeterId::Swr, 0, 2250, true),
           "a keyed SWR minimum can be held before an edge");
     p.setTransmitting(false);
     p.setTransmitting(true);
-    check(p.shouldPublish(MeterId::Swr, 0, 2300, true),
-          "a new keyed interval never inherits the previous transmission's hold");
+    check(p.shouldPublish(MeterId::Swr, 80, 2280, true)
+              && p.shouldPublish(MeterId::Swr, 0, 2300, true),
+          "setTransmitting(false) resets lastPowerRaw and SWR hold across transmissions");
+
+    (void)p.shouldPublish(MeterId::Power, 143, 2320, true);
+    (void)p.shouldPublish(MeterId::Swr, 80, 2340, true);
+    p.reset();
+    p.setTransmitting(true);
+    check(p.shouldPublish(MeterId::Swr, 80, 2360, true)
+              && p.shouldPublish(MeterId::Swr, 0, 2380, true),
+          "reset() clears lastPowerRaw and SWR hold state");
 }
 
 static void testPollerTxImmediateAndAdaptiveCadence()
