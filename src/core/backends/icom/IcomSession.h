@@ -30,6 +30,10 @@ class IcomSession : public QObject {
 
 public:
     static constexpr quint16 kDefaultTxBufferMs = 300;
+    static constexpr quint16 kMinAdaptiveTxBufferMs = 100;
+    static constexpr quint16 kMaxAdaptiveTxBufferMs = 300;
+
+    [[nodiscard]] static int computeAdaptiveTxBufferMs(int rttMs, int jitterMs) noexcept;
 
     struct Params {
         QHostAddress host;
@@ -44,6 +48,7 @@ public:
         std::uint8_t modelHint = 0;
         bool enableTx = true;
         quint16 txBufferMs = kDefaultTxBufferMs;
+        bool adaptiveTxBuffer = true;
         int tokenRenewalMs = 60000;
         int tokenAckGraceMs = 3000;
         int tokenDeadMs = 80000;
@@ -90,6 +95,15 @@ public:
     void sendAudio(std::span<const float> mono, const TxCoordinator::Context& context);
     [[nodiscard]] std::size_t padTxAudioToFrame(const TxCoordinator::Context& context);
     [[nodiscard]] int txAudioDrainMs() const;
+    [[nodiscard]] int negotiatedTxBufferMs() const noexcept
+    {
+        return m_negotiatedTxBufferMs.load(std::memory_order_acquire);
+    }
+    Q_INVOKABLE void setTxLowLatencyMode(bool enabled);
+    [[nodiscard]] bool txLowLatencyMode() const noexcept
+    {
+        return m_txLowLatency.load(std::memory_order_acquire);
+    }
     Q_INVOKABLE void flushTxAudio();
 
     struct Stats {
@@ -132,6 +146,8 @@ private:
     void cleanupDeadControlAssociation(const QHostAddress& host, quint16 controlPort,
                                        bool releaseLease);
     [[nodiscard]] bool isCurrentControlPacket(std::span<const std::uint8_t> packet) const;
+    void recordHandshakeRttSample(int sampleMs) noexcept;
+    void applyTxLowLatencyConfigLocked() noexcept;
     void requestStreamsIfReady();
     void openMediaStreams();
 
@@ -193,6 +209,12 @@ private:
 
     std::uint16_t m_serialSendSeq = 0;
     std::uint16_t m_audioSendSeq = 1;
+    std::optional<qint64> m_loginSentMonoMs;
+    std::optional<qint64> m_initialRenewSentMonoMs;
+    int m_handshakeRttMs = -1;
+    int m_handshakeJitterMs = 0;
+    std::atomic<int> m_negotiatedTxBufferMs{static_cast<int>(kDefaultTxBufferMs)};
+    std::atomic<bool> m_txLowLatency{false};
     mutable QMutex m_txMutex;
     QElapsedTimer m_txPumpClock;
     qint64 m_txFramesSent = 0;
